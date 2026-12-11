@@ -913,25 +913,31 @@ func TestProductModelHealthAndStrictRoutePruning(t *testing.T) {
 	SetRouterWithProductRelay(opsEngine, WebAssets{}, product)
 	SetProductRelayRouter(opsEngine, product)
 
-	for _, tc := range []struct {
-		method    string
-		path      string
-		notStatus int
-	}{
-		{http.MethodGet, "/api/setup", http.StatusNotFound},
-		{http.MethodPost, "/api/user/login", http.StatusNotFound},
-		{http.MethodGet, "/api/channel/", http.StatusNotFound},
-		{http.MethodPost, "/api/channel/", http.StatusNotFound},
-	} {
-		rec := httptest.NewRecorder()
-		opsEngine.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`)))
-		assert.NotEqual(t, tc.notStatus, rec.Code, "%s %s should be mounted when PRODUCT_RELAY_ALLOW_CHANNEL_ADMIN=true", tc.method, tc.path)
-	}
-	// Public relay and self-service routes stay pruned even with channel admin toggle enabled.
+	setupRec := httptest.NewRecorder()
+	opsEngine.ServeHTTP(setupRec, httptest.NewRequest(http.MethodGet, "/api/setup", nil))
+	assert.Equal(t, http.StatusOK, setupRec.Code, "GET /api/setup should be mounted when PRODUCT_RELAY_ALLOW_CHANNEL_ADMIN=true")
+
+	loginRec := httptest.NewRecorder()
+	opsEngine.ServeHTTP(loginRec, httptest.NewRequest(http.MethodPost, "/api/user/login", strings.NewReader(`{}`)))
+	assert.NotEqual(t, http.StatusNotFound, loginRec.Code, "POST /api/user/login should be mounted when PRODUCT_RELAY_ALLOW_CHANNEL_ADMIN=true")
+
 	for _, tc := range []struct {
 		method string
 		path   string
 	}{
+		{http.MethodGet, "/api/channel/"},
+		{http.MethodPost, "/api/channel/"},
+	} {
+		rec := httptest.NewRecorder()
+		opsEngine.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`)))
+		assert.Equal(t, http.StatusUnauthorized, rec.Code, "unauthenticated %s %s must reach AdminAuth when PRODUCT_RELAY_ALLOW_CHANNEL_ADMIN=true", tc.method, tc.path)
+	}
+	// Public relay, SPA fallback, and self-service routes stay pruned even with channel admin toggle enabled.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/"},
 		{http.MethodPost, "/v1/chat/completions"},
 		{http.MethodPost, "/api/user/register"},
 		{http.MethodGet, "/api/oauth/github"},

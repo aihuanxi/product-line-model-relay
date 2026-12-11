@@ -59,11 +59,11 @@ func SetRouter(router *gin.Engine, assets WebAssets) {
 func SetRouterWithProductRelay(router *gin.Engine, assets WebAssets, productRelay *controller.ProductRelay) {
 	SetHealthRouter(router, productRelay)
 	if isProductRelayStrictRoutes() {
+		setStrictProductRelayApiRouter(router, allowProductRelayChannelAdmin())
 		router.Use(middleware.CORS())
 		router.Use(middleware.DecompressRequestMiddleware())
 		router.Use(middleware.BodyStorageCleanup())
 		router.Use(middleware.StatsMiddleware())
-		setStrictProductRelayApiRouter(router, allowProductRelayChannelAdmin())
 		router.NoRoute(controller.RelayNotFound)
 		return
 	}
