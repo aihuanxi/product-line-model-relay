@@ -345,9 +345,25 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	case <-stopChan:
 		// EndReason already set by the goroutine that triggered stopChan
 	case <-c.Request.Context().Done():
-		// 客户端断开：立即 cleanup 关闭上游 resp.Body，解除 scanner 阻塞并让上游停止生成，
-		// 避免为已放弃的请求继续消费上游 token。
-		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, c.Request.Context().Err())
+		if info.ProductAttempt != nil {
+			// Give a detached product relay upstream stream a bounded window to deliver
+			// its trailing usage frame after the downstream client disconnects.
+			drainTimeout := info.ProductAttempt.DrainTimeout
+			if drainTimeout <= 0 {
+				drainTimeout = 10 * time.Second
+			}
+			drainTimer := time.NewTimer(drainTimeout)
+			select {
+			case <-stopChan:
+				drainTimer.Stop()
+			case <-drainTimer.C:
+				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, c.Request.Context().Err())
+			}
+		} else {
+			// 客户端断开：立即 cleanup 关闭上游 resp.Body，解除 scanner 阻塞并让上游停止生成，
+			// 避免为已放弃的请求继续消费上游 token。
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, c.Request.Context().Err())
+		}
 	}
 
 	cleanup()

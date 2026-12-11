@@ -54,6 +54,8 @@ product_relay.single_completion: "The product route supports a single completion
 product_relay.single_limit: "Use one output token limit."
 product_relay.output_limit: "The output token limit is outside the product route limit."
 product_relay.allocation_exhausted: "The local product allocation is exhausted."
+product_relay.allocation_pending: "Product allocation is pending; retry shortly."
+product_relay.idempotency_key_required: "A valid Idempotency-Key header is required."
 product_relay.record_call: "Unable to record the model call."
 product_relay.idempotency_conflict: "This idempotency key belongs to a different request."
 product_relay.channel_unavailable: "The configured product channel is unavailable."

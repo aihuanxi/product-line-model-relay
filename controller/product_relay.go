@@ -28,9 +28,10 @@ import (
 )
 
 const (
-	ProductChatPath    = "/product/v1/chat/completions"
-	productProofHeader = "X-Huanxi-Instance-Credential"
-	productCallTimeout = 15 * time.Minute
+	ProductChatPath           = "/product/v1/chat/completions"
+	productProofHeader        = "X-Huanxi-Instance-Credential"
+	productCallTimeout        = 15 * time.Minute
+	productStreamDrainTimeout = 10 * time.Second
 )
 
 func validProductID(value string) bool {
@@ -50,6 +51,21 @@ func productError(c *gin.Context, status int, code, messageKey string) {
 	c.AbortWithStatusJSON(status, gin.H{"error": gin.H{"type": code, "message": i18n.T(c, messageKey)}})
 }
 
+func writeProductReplay(c *gin.Context, call model.ProductModelCall, bodyHash string, grant *productGrant) {
+	if call.RequestHash != bodyHash || call.InstanceID != grant.InstanceID ||
+		call.BillingAccountID != grant.BillingAccountID || call.OrganizationID != grant.OrganizationID || call.WorkspaceID != grant.WorkspaceID {
+		productError(c, http.StatusConflict, "idempotency_conflict", i18n.MsgProductIdempotencyConflict)
+		return
+	}
+	c.Header(relaycommon.ProductCallIDHeader, call.CallID)
+	c.Header(relaycommon.ProductAttemptIDHeader, call.AttemptID)
+	result := gin.H{"call_id": call.CallID, "attempt_id": call.AttemptID, "status": call.State}
+	if call.State == model.ProductCallConfirmed {
+		result["usage"] = gin.H{"prompt_tokens": call.InputTokens, "completion_tokens": call.OutputTokens, "total_tokens": call.TotalTokens}
+	}
+	c.JSON(http.StatusOK, result)
+}
+
 func (r *ProductRelay) Chat(c *gin.Context) {
 	if r == nil {
 		RelayNotFound(c)
@@ -63,7 +79,7 @@ func (r *ProductRelay) Chat(c *gin.Context) {
 	headers.Del(productProofHeader)
 	headers.Del("Idempotency-Key")
 	c.Request.URL.RawQuery = ""
-	if len(auth) != 1 || len(proofs) != 1 || len(keys) != 1 || !validProductID(keys[0]) {
+	if len(auth) != 1 || len(proofs) != 1 {
 		productError(c, http.StatusUnauthorized, "invalid_resource_credential", i18n.MsgProductCredentialsRequired)
 		return
 	}
@@ -82,6 +98,10 @@ func (r *ProductRelay) Chat(c *gin.Context) {
 	if err != nil {
 		logger.LogWarn(c, "product relay denied: "+err.Error())
 		productError(c, http.StatusUnauthorized, "invalid_resource_credential", i18n.MsgProductInvalidCredential)
+		return
+	}
+	if len(keys) != 1 || !validProductID(keys[0]) {
+		productError(c, http.StatusBadRequest, "invalid_request", i18n.MsgProductIdempotencyKeyRequired)
 		return
 	}
 	mediaType, _, err := mime.ParseMediaType(headers.Get("Content-Type"))
@@ -125,7 +145,7 @@ func (r *ProductRelay) Chat(c *gin.Context) {
 		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductInvalidChat)
 		return
 	}
-	if request.Model != r.config.Model || !slices.Contains(grant.Scope, request.Model) {
+	if !slices.Contains(r.config.Models, request.Model) || !slices.Contains(grant.Scope, request.Model) {
 		productError(c, http.StatusForbidden, "model_not_allowed", i18n.MsgProductModelScope)
 		return
 	}
@@ -162,12 +182,32 @@ func (r *ProductRelay) Chat(c *gin.Context) {
 		return
 	}
 	deadline := admittedAt.Add(productCallTimeout)
-	allocation := trust.material.Allocations[grant.BillingAccountID]
 	callID := sha256.Sum256([]byte(grant.Environment + "\x00" + grant.ProductID + "\x00" + grant.Subject + "\x00" + keys[0]))
+	callIDHex := hex.EncodeToString(callID[:])
+	allocation, hasAllocation := trust.material.Allocations[grant.BillingAccountID]
+	if !hasAllocation {
+		existing, found, err := model.FindProductModelCall(c.Request.Context(), callIDHex)
+		if err != nil {
+			logger.LogError(c, "unable to read product model admission")
+			productError(c, http.StatusServiceUnavailable, "product_metering_unavailable", i18n.MsgProductRecordCall)
+			return
+		}
+		if found {
+			writeProductReplay(c, existing, bodyHash, grant)
+			return
+		}
+		allocation, err = r.ensureAllocation(c.Request.Context(), grant.BillingAccountID)
+		if err != nil {
+			logger.LogWarn(c, "product relay allocation pending: "+err.Error())
+			c.Header("Retry-After", "2")
+			productError(c, http.StatusServiceUnavailable, "allocation_pending", i18n.MsgProductAllocationPending)
+			return
+		}
+	}
 	allocationKey := sha256.Sum256([]byte(grant.Environment + "\x00" + grant.ProductID + "\x00" + allocation.ID))
 	scope := model.ProductCallScope{ProductID: grant.ProductID, Environment: grant.Environment, PartitionID: r.config.PartitionID}
 	call, chosen, err := model.BeginProductModelCall(c.Request.Context(), model.ProductModelCall{
-		CallID: hex.EncodeToString(callID[:]), AttemptID: uuid.NewString(), RequestHash: bodyHash, State: model.ProductCallInFlight,
+		CallID: callIDHex, AttemptID: uuid.NewString(), RequestHash: bodyHash, State: model.ProductCallInFlight,
 		ProductID: grant.ProductID, Environment: grant.Environment, DeliveryScope: scope.Key(), ProductUserID: grant.Subject,
 		WorkspaceID: grant.WorkspaceID, BillingAccountID: grant.BillingAccountID, OrganizationID: grant.OrganizationID, InstanceID: grant.InstanceID,
 		AccessID: grant.AccessID, IssuanceID: grant.ID, AllocationID: allocation.ID, Model: request.Model, ChannelID: r.config.ChannelID,
@@ -183,29 +223,26 @@ func (r *ProductRelay) Chat(c *gin.Context) {
 		}
 		return
 	}
-	if !chosen && (call.RequestHash != bodyHash || call.InstanceID != grant.InstanceID ||
-		call.BillingAccountID != grant.BillingAccountID || call.OrganizationID != grant.OrganizationID || call.WorkspaceID != grant.WorkspaceID) {
-		productError(c, http.StatusConflict, "idempotency_conflict", i18n.MsgProductIdempotencyConflict)
+	if !chosen {
+		writeProductReplay(c, call, bodyHash, grant)
 		return
 	}
 	c.Header(relaycommon.ProductCallIDHeader, call.CallID)
 	c.Header(relaycommon.ProductAttemptIDHeader, call.AttemptID)
-	if !chosen {
-		result := gin.H{"call_id": call.CallID, "attempt_id": call.AttemptID, "status": call.State}
-		if call.State == model.ProductCallConfirmed {
-			result["usage"] = gin.H{"prompt_tokens": call.InputTokens, "completion_tokens": call.OutputTokens, "total_tokens": call.TotalTokens}
-		}
-		c.JSON(http.StatusOK, result)
-		return
-	}
 
 	attemptContext, cancel := context.WithDeadline(c.Request.Context(), deadline)
 	defer cancel()
 	c.Request = c.Request.WithContext(attemptContext)
-	attempt := &relaycommon.ProductRelayAttempt{ID: call.AttemptID}
+	upstreamContext, cancelUpstream := context.WithDeadline(context.Background(), deadline)
+	defer cancelUpstream()
+	attempt := &relaycommon.ProductRelayAttempt{
+		ID:              call.AttemptID,
+		UpstreamContext: upstreamContext,
+		DrainTimeout:    productStreamDrainTimeout,
+	}
 	usageSaved := false
 	persist := func(state string) error {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(attemptContext), 3*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if validProductID(attempt.ProviderRequest) {
 			call.ProviderRequest = attempt.ProviderRequest

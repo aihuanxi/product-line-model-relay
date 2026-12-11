@@ -248,14 +248,14 @@ Pin an image version from [Releases](https://github.com/QuantumNous/new-api/rele
 
 ### Product chat relay
 
-Set `PRODUCT_RELAY_CONFIG_FILE` to enable `POST /product/v1/chat/completions` for one product environment and one OpenAI channel. Use `/product/v1` as the SDK base path and HTTPS at the public ingress. The channel must list the configured model and support native chat completions with streaming usage. Configure its provider key in the channel and leave its parameter overrides empty. Inject the resource service credential through `PRODUCT_RELAY_BILLING_TOKEN`.
+Set `PRODUCT_RELAY_CONFIG_FILE` to enable `POST /product/v1/chat/completions` for one product environment and one OpenAI channel. Use `/product/v1` as the SDK base path and HTTPS at the public ingress. The channel must list every configured model and support native chat completions with streaming usage. Configure its provider key in the channel and leave its parameter overrides empty. Inject the resource service credential through `PRODUCT_RELAY_BILLING_TOKEN`.
 
 ```json
 {
   "issuer": "example-issuer",
   "product_id": "example-product",
   "environment": "test",
-  "model": "example-model",
+  "models": ["example-model"],
   "channel_id": 1,
   "max_output_tokens": 256,
   "trust_file": "/etc/model-relay/verification.json",
@@ -265,11 +265,15 @@ Set `PRODUCT_RELAY_CONFIG_FILE` to enable `POST /product/v1/chat/completions` fo
 }
 ```
 
-The background worker retrieves the v1 verification snapshot every 15 seconds and publishes it before obtaining missing call allocations for the configured billing accounts. Mount the verification file's directory on persistent storage with write access for the relay. The worker replaces the cache atomically. After a restart or a billing service outage, the relay uses the last persisted snapshot, credential expiry and remaining allocations. Replicas for the same partition share the main database. Each worker recovers and reports calls for its configured product, environment and partition.
+Single-model configs using `"model": "example-model"` remain supported alongside `"models"`. `billing_account_ids` is optional: listed accounts are pre-warmed in the background, and any verified `billingAccountId` without a local allocation is provisioned dynamically on demand via a per-account singleflight `POST /internal/v1/allocations` call (returning HTTP 503 `allocation_pending` with `Retry-After` if not yet ready).
+
+The background worker fetches the initial v1 verification snapshot and subsequently polls incremental changes via `GET /internal/v1/resource-verification/changes?after=<version>` every 15 seconds, falling back to a full snapshot on `409 snapshot_required` or legacy servers. Mount the verification file's directory on persistent storage with write access for the relay. The worker replaces the cache atomically. After a restart or a billing service outage, the relay uses the last persisted snapshot, credential expiry and remaining allocations. Replicas for the same partition share the main database. Each worker recovers and reports calls for its configured product, environment and partition.
+
+`GET /healthz` reports process liveness and `GET /readyz` checks database (and Redis when enabled) plus loaded verification trust (staying ready during temporary billing outages once a snapshot is loaded). When `PRODUCT_RELAY_CONFIG_FILE` is set or `PRODUCT_RELAY_STRICT_ROUTES=true`, unmanaged public relay and self-service routes (`/v1/*`, `/v1beta/*`, `/pg/*`, `/api/user/register`, `/api/oauth/*`, and payment callbacks) are pruned while keeping `/healthz`, `/readyz`, `/api/status`, `/api/product-model/calls/*`, and `POST /product/v1/chat/completions`. Set `PRODUCT_RELAY_ALLOW_CHANNEL_ADMIN=true` on controlled internal/test deployments to additionally mount `/api/setup`, `/api/user/login`, and `/api/channel/*` for upstream channel provisioning.
 
 Send the resource JWT in `Authorization: Bearer <token>` and the registered instance credential in `X-Huanxi-Instance-Credential`. The relay validates Ed25519 signing keys, the `model-relay` audience, the configured product and environment, the model scope, the instance credential digest and the revoked access IDs. It consumes both headers at the ingress.
 
-Use a stable `Idempotency-Key` per original call. The gateway returns `X-Product-Call-Id` and `X-Product-Attempt-Id`. An authenticated replay with the same bytes and attribution returns a JSON status record and any confirmed usage. Reusing a key with different bytes or attribution returns HTTP 409. Each admitted attempt consumes one call credit. Unknown outcomes retain the original attempt and provider identifiers for review.
+Use a stable `Idempotency-Key` per original call (missing or invalid keys return HTTP 400 `invalid_request`). The gateway returns `X-Product-Call-Id` and `X-Product-Attempt-Id`. An authenticated replay with the same bytes and attribution returns a JSON status record and any confirmed usage. Reusing a key with different bytes or attribution returns HTTP 409. Each admitted attempt consumes one call credit. Unknown outcomes retain the original attempt and provider identifiers for review.
 
 The outbox sends confirmed and pending v1 events to `/internal/v1/usage:ingest`. Confirmed events carry actual input and output tokens and require a `posted` acknowledgement. Pending events retain the original attribution and evidence reference and accept a `pending` or `posted` acknowledgement. The worker resends unacknowledged events with the original event IDs.
 
