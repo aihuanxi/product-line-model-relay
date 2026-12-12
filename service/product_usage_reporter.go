@@ -174,6 +174,18 @@ func (r *ProductUsageReporter) Flush(ctx context.Context) error {
 	return ackErrors
 }
 
+// ProductBillingHTTPError captures a non-2xx HTTP status and optional error
+// code returned by the resource billing service.
+type ProductBillingHTTPError struct {
+	Path       string
+	StatusCode int
+	Code       string
+}
+
+func (e *ProductBillingHTTPError) Error() string {
+	return fmt.Sprintf("resource billing %s returned HTTP %d", e.Path, e.StatusCode)
+}
+
 // ResourceJSON is used by the background controls and the usage reporter.
 func (r *ProductUsageReporter) ResourceJSON(ctx context.Context, method, path string, input, output any) error {
 	var body io.Reader
@@ -198,7 +210,13 @@ func (r *ProductUsageReporter) ResourceJSON(ctx context.Context, method, path st
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("resource billing %s returned HTTP %d", path, resp.StatusCode)
+		var errPayload struct {
+			Error string `json:"error"`
+		}
+		if raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096)); readErr == nil && len(raw) > 0 {
+			_ = common.Unmarshal(raw, &errPayload)
+		}
+		return &ProductBillingHTTPError{Path: path, StatusCode: resp.StatusCode, Code: errPayload.Error}
 	}
 	if resp.Header.Get("X-Huanxi-Contract-Version") != ProductResourceContract {
 		return errors.New("unexpected resource billing response version")

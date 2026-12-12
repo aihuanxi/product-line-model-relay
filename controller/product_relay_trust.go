@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -8,7 +9,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -22,6 +25,12 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/sync/singleflight"
+)
+
+const (
+	productAllocationTimeout = 5 * time.Second
+	maxVerificationPages     = 50
 )
 
 type productRelayConfig struct {
@@ -29,6 +38,7 @@ type productRelayConfig struct {
 	ProductID         string   `json:"product_id"`
 	Environment       string   `json:"environment"`
 	Model             string   `json:"model"`
+	Models            []string `json:"models"`
 	ChannelID         int      `json:"channel_id"`
 	MaxOutputTokens   uint     `json:"max_output_tokens"`
 	TrustFile         string   `json:"trust_file"`
@@ -47,22 +57,46 @@ type productVerificationKey struct {
 	VerifyUntil *time.Time `json:"verifyUntil"`
 }
 
+type productVerificationInstance struct {
+	ID               string `json:"runtimeInstanceId"`
+	Generation       int    `json:"generation"`
+	CredentialSHA256 string `json:"credentialSha256"`
+}
+
+type productVerificationRevocation struct {
+	AccessID  string    `json:"accessId"`
+	RevokedAt time.Time `json:"revokedAt"`
+}
+
 type productVerificationSnapshot struct {
-	ContractVersion string                   `json:"contractVersion"`
-	ProductID       string                   `json:"productId"`
-	Environment     string                   `json:"environment"`
-	Audience        string                   `json:"audience"`
-	Version         uint64                   `json:"version"`
-	Keys            []productVerificationKey `json:"keys"`
-	Instances       []struct {
-		ID               string `json:"runtimeInstanceId"`
-		Generation       int    `json:"generation"`
-		CredentialSHA256 string `json:"credentialSha256"`
-	} `json:"instances"`
-	Revocations []struct {
-		AccessID  string    `json:"accessId"`
-		RevokedAt time.Time `json:"revokedAt"`
-	} `json:"revocations"`
+	ContractVersion string                          `json:"contractVersion"`
+	ProductID       string                          `json:"productId"`
+	Environment     string                          `json:"environment"`
+	Audience        string                          `json:"audience"`
+	Version         uint64                          `json:"version"`
+	Keys            []productVerificationKey        `json:"keys"`
+	Instances       []productVerificationInstance   `json:"instances"`
+	Revocations     []productVerificationRevocation `json:"revocations"`
+}
+
+type productVerificationChange struct {
+	Version           uint64                         `json:"version"`
+	Kind              string                         `json:"kind"`
+	Key               *productVerificationKey        `json:"key,omitempty"`
+	Instance          *productVerificationInstance   `json:"instance,omitempty"`
+	RuntimeInstanceID string                         `json:"runtimeInstanceId,omitempty"`
+	Revocation        *productVerificationRevocation `json:"revocation,omitempty"`
+}
+
+type productVerificationChanges struct {
+	ContractVersion string                      `json:"contractVersion"`
+	ProductID       string                      `json:"productId"`
+	Environment     string                      `json:"environment"`
+	Audience        string                      `json:"audience"`
+	FromVersion     uint64                      `json:"fromVersion"`
+	ToVersion       uint64                      `json:"toVersion"`
+	LatestVersion   uint64                      `json:"latestVersion"`
+	Changes         []productVerificationChange `json:"changes"`
 }
 
 type productAllocation struct {
@@ -103,9 +137,12 @@ type productGrant struct {
 }
 
 type ProductRelay struct {
-	config   productRelayConfig
-	trust    atomic.Pointer[productRelayTrust]
-	reporter *service.ProductUsageReporter
+	config            productRelayConfig
+	trust             atomic.Pointer[productRelayTrust]
+	trustMu           sync.Mutex
+	allocations       singleflight.Group
+	allocationTimeout time.Duration
+	reporter          *service.ProductUsageReporter
 }
 
 func LoadProductRelay(path, serviceToken string) (*ProductRelay, error) {
@@ -116,17 +153,36 @@ func LoadProductRelay(path, serviceToken string) (*ProductRelay, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &ProductRelay{}
+	r := &ProductRelay{allocationTimeout: productAllocationTimeout}
 	if err := common.Unmarshal(data, &r.config); err != nil {
 		return nil, errors.New("invalid product relay configuration JSON")
 	}
 	cfg := r.config
+	allowedModels := make([]string, 0, len(cfg.Models)+1)
+	if cfg.Model != "" {
+		if len(cfg.Model) > 128 {
+			return nil, errors.New("incomplete or invalid product relay configuration")
+		}
+		allowedModels = append(allowedModels, cfg.Model)
+	}
+	for _, m := range cfg.Models {
+		if m == "" || len(m) > 128 {
+			return nil, errors.New("incomplete or invalid product relay configuration")
+		}
+		if !slices.Contains(allowedModels, m) {
+			allowedModels = append(allowedModels, m)
+		}
+	}
 	if cfg.Issuer == "" || !validProductID(cfg.ProductID) || !validProductID(cfg.Environment) ||
-		cfg.Model == "" || len(cfg.Model) > 128 || cfg.ChannelID <= 0 || cfg.TrustFile == "" ||
+		len(allowedModels) == 0 || cfg.ChannelID <= 0 || cfg.TrustFile == "" ||
 		cfg.MaxOutputTokens == 0 || helper.ExceedsMaxTokensLimit(&cfg.MaxOutputTokens) ||
-		!validProductID(cfg.PartitionID) || len(cfg.BillingAccountIDs) == 0 ||
+		!validProductID(cfg.PartitionID) ||
 		slices.ContainsFunc(cfg.BillingAccountIDs, func(id string) bool { return !validProductID(id) }) {
 		return nil, errors.New("incomplete or invalid product relay configuration")
+	}
+	r.config.Models = allowedModels
+	if r.config.Model == "" {
+		r.config.Model = allowedModels[0]
 	}
 	r.reporter, err = service.NewProductUsageReporter(cfg.BillingURL, serviceToken, model.ProductCallScope{
 		ProductID: cfg.ProductID, Environment: cfg.Environment, PartitionID: cfg.PartitionID,
@@ -156,12 +212,32 @@ func LoadProductRelay(path, serviceToken string) (*ProductRelay, error) {
 	return r, nil
 }
 
+// Ready reports whether this relay has loaded a valid verification snapshot.
+func (r *ProductRelay) Ready() bool {
+	return r != nil && r.trust.Load() != nil
+}
+
+func (r *ProductRelay) effectiveAllocationTimeout() time.Duration {
+	if r.allocationTimeout > 0 {
+		return r.allocationTimeout
+	}
+	return productAllocationTimeout
+}
+
 func (r *ProductRelay) compileTrust(material productVerificationMaterial) (*productRelayTrust, error) {
 	snapshot := material.Snapshot
 	if snapshot.ContractVersion != service.ProductResourceContract || snapshot.Audience != service.ProductResourceAudience ||
 		snapshot.ProductID != r.config.ProductID || snapshot.Environment != r.config.Environment {
 		return nil, errors.New("unexpected product verification realm or contract")
 	}
+	allocations := make(map[string]productAllocation, len(material.Allocations))
+	for account, allocation := range material.Allocations {
+		if !validProductID(account) || !r.validAllocation(account, allocation) {
+			return nil, errors.New("invalid product allocation")
+		}
+		allocations[account] = allocation
+	}
+	material.Allocations = allocations
 	trust := &productRelayTrust{
 		material:  material,
 		keys:      make(map[string]productTrustedKey, len(snapshot.Keys)),
@@ -185,11 +261,6 @@ func (r *ProductRelay) compileTrust(material productVerificationMaterial) (*prod
 	}
 	for _, revocation := range snapshot.Revocations {
 		trust.revoked[revocation.AccessID] = true
-	}
-	for account, allocation := range material.Allocations {
-		if !slices.Contains(r.config.BillingAccountIDs, account) || !r.validAllocation(account, allocation) {
-			return nil, errors.New("invalid product allocation")
-		}
 	}
 	return trust, nil
 }
@@ -218,69 +289,240 @@ func (r *ProductRelay) Run(ctx context.Context) {
 	}
 }
 
-func (r *ProductRelay) syncTrust(ctx context.Context, nextAccount *int) error {
-	var snapshot productVerificationSnapshot
-	if err := r.reporter.ResourceJSON(ctx, http.MethodGet, "/internal/v1/resource-verification/snapshot", nil, &snapshot); err != nil {
-		return err
-	}
-	current := r.trust.Load()
-	material := productVerificationMaterial{Snapshot: snapshot}
-	if current != nil {
-		if snapshot.Version < current.material.Snapshot.Version {
-			return errors.New("product verification snapshot version went backwards")
+func (r *ProductRelay) ensureAllocation(ctx context.Context, billingAccountID string) (productAllocation, error) {
+	if current := r.trust.Load(); current != nil {
+		if allocation, exists := current.material.Allocations[billingAccountID]; exists {
+			return allocation, nil
 		}
-		material.Allocations = current.material.Allocations
 	}
-	if current == nil || snapshot.Version > current.material.Snapshot.Version {
-		if err := r.storeTrust(material); err != nil {
+	timeout := r.effectiveAllocationTimeout()
+	ch := r.allocations.DoChan(billingAccountID, func() (any, error) {
+		if current := r.trust.Load(); current != nil {
+			if allocation, exists := current.material.Allocations[billingAccountID]; exists {
+				return allocation, nil
+			}
+		}
+		allocCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		var allocation productAllocation
+		request := map[string]string{"billingAccountId": billingAccountID, "partitionId": r.config.PartitionID}
+		if err := r.reporter.ResourceJSON(allocCtx, http.MethodPost, "/internal/v1/allocations", request, &allocation); err != nil {
+			return productAllocation{}, err
+		}
+		if !r.validAllocation(billingAccountID, allocation) {
+			return productAllocation{}, errors.New("invalid product allocation")
+		}
+		r.trustMu.Lock()
+		defer r.trustMu.Unlock()
+		latest := r.trust.Load()
+		if latest == nil {
+			return productAllocation{}, errors.New("product verification unavailable")
+		}
+		material := latest.material
+		material.Allocations = make(map[string]productAllocation, len(latest.material.Allocations)+1)
+		maps.Copy(material.Allocations, latest.material.Allocations)
+		material.Allocations[billingAccountID] = allocation
+		if err := r.storeTrustLocked(material); err != nil {
+			return productAllocation{}, err
+		}
+		return allocation, nil
+	})
+	waitTimer := time.NewTimer(timeout)
+	defer waitTimer.Stop()
+	select {
+	case result := <-ch:
+		if result.Err != nil {
+			return productAllocation{}, result.Err
+		}
+		return result.Val.(productAllocation), nil
+	case <-ctx.Done():
+		return productAllocation{}, ctx.Err()
+	case <-waitTimer.C:
+		return productAllocation{}, errors.New("product allocation timed out")
+	}
+}
+
+func (r *ProductRelay) syncTrust(ctx context.Context, nextAccount *int) error {
+	current := r.trust.Load()
+	needSnapshot := current == nil || current.material.Snapshot.Version > math.MaxInt32
+	allowReset := false
+
+	if !needSnapshot {
+		updated, fallback, reset, err := r.fetchIncrementalChanges(ctx, current.material.Snapshot)
+		if err != nil {
 			return err
 		}
-	} else {
-		material = current.material
+		if fallback {
+			needSnapshot = true
+			allowReset = reset
+		} else if updated.Version > current.material.Snapshot.Version {
+			if err := r.saveSnapshot(updated, false); err != nil {
+				return err
+			}
+		}
 	}
 
-	// Publish revocations before provisioning. Bound the entire allocation pass
-	// so a slow account cannot hold up the next verification snapshot.
+	if needSnapshot {
+		var snapshot productVerificationSnapshot
+		if err := r.reporter.ResourceJSON(ctx, http.MethodGet, "/internal/v1/resource-verification/snapshot", nil, &snapshot); err != nil {
+			return err
+		}
+		if err := r.saveSnapshot(snapshot, allowReset); err != nil {
+			return err
+		}
+	}
+
+	// Publish revocations before pre-warming any legacy static billing accounts.
+	// Unlisted accounts are provisioned dynamically on first verified request.
+	accounts := r.config.BillingAccountIDs
+	if len(accounts) == 0 {
+		return nil
+	}
 	provisioning, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	previous := material.Allocations
-	material.Allocations = make(map[string]productAllocation, len(previous))
-	maps.Copy(material.Allocations, previous)
 	var allocationErr error
-	accounts := r.config.BillingAccountIDs
 	for range len(accounts) {
 		if provisioning.Err() != nil {
 			break
 		}
 		account := accounts[*nextAccount]
 		*nextAccount = (*nextAccount + 1) % len(accounts)
-		if _, exists := material.Allocations[account]; exists {
-			continue
+		if latest := r.trust.Load(); latest != nil {
+			if _, exists := latest.material.Allocations[account]; exists {
+				continue
+			}
 		}
-		var allocation productAllocation
-		request := map[string]string{"billingAccountId": account, "partitionId": r.config.PartitionID}
-		if err := r.reporter.ResourceJSON(provisioning, http.MethodPost, "/internal/v1/allocations", request, &allocation); err != nil {
+		if _, err := r.ensureAllocation(provisioning, account); err != nil {
 			allocationErr = errors.Join(allocationErr, err)
-			continue
 		}
-		if !r.validAllocation(account, allocation) {
-			allocationErr = errors.Join(allocationErr, errors.New("invalid product allocation"))
-			continue
-		}
-		material.Allocations[account] = allocation
-	}
-	if len(material.Allocations) > len(previous) {
-		allocationErr = errors.Join(allocationErr, r.storeTrust(material))
 	}
 	return allocationErr
 }
 
-func (r *ProductRelay) storeTrust(material productVerificationMaterial) error {
+func (r *ProductRelay) fetchIncrementalChanges(ctx context.Context, base productVerificationSnapshot) (productVerificationSnapshot, bool, bool, error) {
+	snapshot := base
+	for range maxVerificationPages {
+		var delta productVerificationChanges
+		path := fmt.Sprintf("/internal/v1/resource-verification/changes?after=%d", snapshot.Version)
+		err := r.reporter.ResourceJSON(ctx, http.MethodGet, path, nil, &delta)
+		if err != nil {
+			var httpErr *service.ProductBillingHTTPError
+			if errors.As(err, &httpErr) {
+				if httpErr.StatusCode == http.StatusConflict && (httpErr.Code == "" || httpErr.Code == "snapshot_required") {
+					return productVerificationSnapshot{}, true, true, nil
+				}
+				if httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusMethodNotAllowed || httpErr.StatusCode == http.StatusNotImplemented {
+					return productVerificationSnapshot{}, true, false, nil
+				}
+			}
+			return productVerificationSnapshot{}, false, false, err
+		}
+		next, err := applyVerificationChanges(snapshot, delta)
+		if err != nil {
+			return productVerificationSnapshot{}, true, true, nil
+		}
+		snapshot = next
+		if len(delta.Changes) == 0 || delta.ToVersion >= delta.LatestVersion {
+			return snapshot, false, false, nil
+		}
+	}
+	return productVerificationSnapshot{}, true, false, nil
+}
+
+func applyVerificationChanges(base productVerificationSnapshot, delta productVerificationChanges) (productVerificationSnapshot, error) {
+	if delta.ContractVersion != service.ProductResourceContract ||
+		delta.ProductID != base.ProductID || delta.Environment != base.Environment || delta.Audience != base.Audience ||
+		delta.FromVersion != base.Version || delta.ToVersion != delta.FromVersion+uint64(len(delta.Changes)) ||
+		delta.ToVersion > delta.LatestVersion || (delta.LatestVersion > delta.FromVersion && len(delta.Changes) == 0) {
+		return productVerificationSnapshot{}, errors.New("verification changes do not follow local snapshot")
+	}
+	if len(delta.Changes) == 0 {
+		return base, nil
+	}
+	keys := make(map[string]productVerificationKey, len(base.Keys))
+	for _, key := range base.Keys {
+		keys[key.KeyID] = key
+	}
+	instances := make(map[string]productVerificationInstance, len(base.Instances))
+	for _, instance := range base.Instances {
+		instances[instance.ID] = instance
+	}
+	revocations := make(map[string]productVerificationRevocation, len(base.Revocations))
+	for _, revocation := range base.Revocations {
+		revocations[revocation.AccessID] = revocation
+	}
+	for index, change := range delta.Changes {
+		if change.Version != delta.FromVersion+uint64(index)+1 {
+			return productVerificationSnapshot{}, errors.New("verification change version gap")
+		}
+		switch change.Kind {
+		case "key_upsert":
+			if change.Key == nil {
+				return productVerificationSnapshot{}, errors.New("missing key in verification change")
+			}
+			keys[change.Key.KeyID] = *change.Key
+		case "instance_upsert":
+			if change.Instance == nil {
+				return productVerificationSnapshot{}, errors.New("missing instance in verification change")
+			}
+			instances[change.Instance.ID] = *change.Instance
+		case "instance_remove":
+			if change.RuntimeInstanceID == "" {
+				return productVerificationSnapshot{}, errors.New("missing runtimeInstanceId in verification change")
+			}
+			delete(instances, change.RuntimeInstanceID)
+		case "access_revoke":
+			if change.Revocation == nil {
+				return productVerificationSnapshot{}, errors.New("missing revocation in verification change")
+			}
+			revocations[change.Revocation.AccessID] = *change.Revocation
+		default:
+			return productVerificationSnapshot{}, errors.New("unsupported verification change kind")
+		}
+	}
+	nextKeys := slices.Collect(maps.Values(keys))
+	slices.SortFunc(nextKeys, func(a, b productVerificationKey) int { return cmp.Compare(a.KeyID, b.KeyID) })
+	nextInstances := slices.Collect(maps.Values(instances))
+	slices.SortFunc(nextInstances, func(a, b productVerificationInstance) int { return cmp.Compare(a.ID, b.ID) })
+	nextRevocations := slices.Collect(maps.Values(revocations))
+	slices.SortFunc(nextRevocations, func(a, b productVerificationRevocation) int { return cmp.Compare(a.AccessID, b.AccessID) })
+
+	return productVerificationSnapshot{
+		ContractVersion: base.ContractVersion,
+		ProductID:       base.ProductID,
+		Environment:     base.Environment,
+		Audience:        base.Audience,
+		Version:         delta.ToVersion,
+		Keys:            nextKeys,
+		Instances:       nextInstances,
+		Revocations:     nextRevocations,
+	}, nil
+}
+
+func (r *ProductRelay) saveSnapshot(snapshot productVerificationSnapshot, allowReset bool) error {
+	r.trustMu.Lock()
+	defer r.trustMu.Unlock()
+	latest := r.trust.Load()
+	material := productVerificationMaterial{Snapshot: snapshot}
+	if latest != nil {
+		if !allowReset && snapshot.Version < latest.material.Snapshot.Version {
+			return errors.New("product verification snapshot version went backwards")
+		}
+		material.Allocations = make(map[string]productAllocation, len(latest.material.Allocations))
+		maps.Copy(material.Allocations, latest.material.Allocations)
+		if !allowReset && snapshot.Version == latest.material.Snapshot.Version {
+			return nil
+		}
+	}
+	return r.storeTrustLocked(material)
+}
+
+func (r *ProductRelay) storeTrustLocked(material productVerificationMaterial) error {
 	trust, err := r.compileTrust(material)
 	if err != nil {
 		return err
 	}
-	data, err := common.Marshal(material)
+	data, err := common.Marshal(trust.material)
 	if err != nil {
 		return err
 	}

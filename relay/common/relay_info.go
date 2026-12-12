@@ -1,6 +1,7 @@
 package common
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -90,6 +91,8 @@ const (
 // The authorization and customer attribution stay at the product entry point.
 type ProductRelayAttempt struct {
 	ID              string
+	UpstreamContext context.Context
+	DrainTimeout    time.Duration
 	Dispatched      bool
 	UpstreamStatus  int
 	UpstreamModel   string

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -664,4 +665,701 @@ func (f productRouteFixture) post(t *testing.T, engine *gin.Engine, key, body st
 	response := httptest.NewRecorder()
 	engine.ServeHTTP(response, f.request(t, key, body, f.claims()))
 	return response
+}
+
+func TestProductModelDynamicAllocationSingleflightAndPending(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
+
+	var allocCalls atomic.Int32
+	gateEntered := make(chan struct{})
+	releaseGate := make(chan struct{})
+	slowEntered := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	unblockGate := sync.OnceFunc(func() { close(releaseGate) })
+	unblockSlow := sync.OnceFunc(func() { close(releaseSlow) })
+	t.Cleanup(unblockGate)
+	t.Cleanup(unblockSlow)
+
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/v1/allocations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req struct {
+			BillingAccountID string `json:"billingAccountId"`
+			PartitionID      string `json:"partitionId"`
+		}
+		if !assert.NoError(t, common.DecodeJsonBody(r.Body, &req)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch req.BillingAccountID {
+		case "personal-new-1":
+			if allocCalls.Add(1) == 1 {
+				close(gateEntered)
+			}
+			select {
+			case <-releaseGate:
+			case <-r.Context().Done():
+				return
+			}
+			w.Header().Set("X-Huanxi-Contract-Version", service.ProductResourceContract)
+			payload, _ := common.Marshal(map[string]any{
+				"allocationId": "alloc-personal-new-1", "billingAccountId": req.BillingAccountID,
+				"partitionId": req.PartitionID, "audience": service.ProductResourceAudience, "admissionLimit": 10,
+			})
+			_, _ = w.Write(payload)
+		case "personal-unavailable":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "personal-slow":
+			select {
+			case <-slowEntered:
+			default:
+				close(slowEntered)
+			}
+			select {
+			case <-releaseSlow:
+			case <-r.Context().Done():
+				return
+			}
+			w.Header().Set("X-Huanxi-Contract-Version", service.ProductResourceContract)
+			payload, _ := common.Marshal(map[string]any{
+				"allocationId": "alloc-personal-slow", "billingAccountId": req.BillingAccountID,
+				"partitionId": req.PartitionID, "audience": service.ProductResourceAudience, "admissionLimit": 10,
+			})
+			_, _ = w.Write(payload)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(peer.Close)
+
+	fixture := newProductRouteFixture(t, channel.Id, peer.URL, 10)
+	// Remove static billing_account_ids completely to verify dynamic-only configuration.
+	cfgData, err := common.Marshal(map[string]any{
+		"issuer": "test-resource", "product_id": "sample-product", "environment": "test", "model": relayTestModel,
+		"channel_id": channel.Id, "max_output_tokens": 64, "trust_file": fixture.trustPath,
+		"billing_url": peer.URL, "partition_id": "relay-test",
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(fixture.configPath, cfgData, 0600))
+	engine := fixture.router(t)
+
+	// Two concurrent requests for the same unknown personal billingAccountId must share one singleflight call.
+	var wg sync.WaitGroup
+	responses := make([]*httptest.ResponseRecorder, 2)
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			claims := fixture.claims()
+			claims["billingAccountId"] = "personal-new-1"
+			claims["organizationId"] = ""
+			claims["workspaceId"] = ""
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, fixture.request(t, fmt.Sprintf("dyn-key-%d", idx), relayTestBody, claims))
+			responses[idx] = rec
+		}(i)
+	}
+	select {
+	case <-gateEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("on-demand allocation was not invoked")
+	}
+	// Release after a brief yield so the second goroutine joins singleflight.
+	time.Sleep(25 * time.Millisecond)
+	unblockGate()
+	wg.Wait()
+	for i, rec := range responses {
+		require.Equal(t, http.StatusOK, rec.Code, "request %d: %s", i, rec.Body.String())
+	}
+	assert.Equal(t, int32(1), allocCalls.Load(), "singleflight must issue only one allocation call")
+
+	// Subsequent call for the same dynamic account must hit the persisted local cache.
+	claims := fixture.claims()
+	claims["billingAccountId"] = "personal-new-1"
+	claims["organizationId"] = ""
+	claims["workspaceId"] = ""
+	cachedRec := httptest.NewRecorder()
+	engine.ServeHTTP(cachedRec, fixture.request(t, "dyn-key-cached", relayTestBody, claims))
+	require.Equal(t, http.StatusOK, cachedRec.Code, cachedRec.Body.String())
+	assert.Equal(t, int32(1), allocCalls.Load())
+
+	// Reload from disk trust file without static billing_account_ids and verify dynamic allocation persists.
+	reloaded := fixture.router(t)
+	reloadedRec := httptest.NewRecorder()
+	reloaded.ServeHTTP(reloadedRec, fixture.request(t, "dyn-key-reloaded", relayTestBody, claims))
+	require.Equal(t, http.StatusOK, reloadedRec.Code, reloadedRec.Body.String())
+	assert.Equal(t, int32(1), allocCalls.Load())
+
+	// Unavailable billing service returns 503 allocation_pending with Retry-After.
+	unavailClaims := fixture.claims()
+	unavailClaims["billingAccountId"] = "personal-unavailable"
+	unavailRec := httptest.NewRecorder()
+	engine.ServeHTTP(unavailRec, fixture.request(t, "dyn-unavailable", relayTestBody, unavailClaims))
+	assert.Equal(t, http.StatusServiceUnavailable, unavailRec.Code)
+	assert.Contains(t, unavailRec.Body.String(), `"allocation_pending"`)
+	assert.NotEmpty(t, unavailRec.Header().Get("Retry-After"))
+
+	// In-flight allocation exceeding caller wait returns 503 allocation_pending with Retry-After.
+	slowClaims := fixture.claims()
+	slowClaims["billingAccountId"] = "personal-slow"
+	slowCtx, cancelSlow := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancelSlow()
+	slowReq := fixture.request(t, "dyn-slow", relayTestBody, slowClaims).WithContext(slowCtx)
+	slowRec := httptest.NewRecorder()
+	engine.ServeHTTP(slowRec, slowReq)
+	assert.Equal(t, http.StatusServiceUnavailable, slowRec.Code)
+	assert.Contains(t, slowRec.Body.String(), `"allocation_pending"`)
+	assert.NotEmpty(t, slowRec.Header().Get("Retry-After"))
+	// Once the in-flight singleflight finishes, a subsequent retry succeeds from cache.
+	unblockSlow()
+	require.Eventually(t, func() bool {
+		retryRec := httptest.NewRecorder()
+		engine.ServeHTTP(retryRec, fixture.request(t, "dyn-slow-retry", relayTestBody, slowClaims))
+		return retryRec.Code == http.StatusOK
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestProductModelHealthAndStrictRoutePruning(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
+	fixture := newProductRouteFixture(t, channel.Id, "http://127.0.0.1:1", 10)
+	product, err := controller.LoadProductRelay(fixture.configPath, "fixture-metering-key")
+	require.NoError(t, err)
+
+	// Unloaded trust file must make /readyz return 503 while /healthz stays 200.
+	unloadedDir := t.TempDir()
+	unloadedCfgPath := filepath.Join(unloadedDir, "route.json")
+	unloadedCfg, err := common.Marshal(map[string]any{
+		"issuer": "test-resource", "product_id": "sample-product", "environment": "test", "model": relayTestModel,
+		"channel_id": channel.Id, "max_output_tokens": 64, "trust_file": filepath.Join(unloadedDir, "missing-trust.json"),
+		"billing_url": "http://127.0.0.1:1", "partition_id": "relay-test",
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(unloadedCfgPath, unloadedCfg, 0600))
+	unloadedProduct, err := controller.LoadProductRelay(unloadedCfgPath, "fixture-metering-key")
+	require.NoError(t, err)
+	unloadedEngine := gin.New()
+	SetHealthRouter(unloadedEngine, unloadedProduct)
+	reqHealth := httptest.NewRecorder()
+	unloadedEngine.ServeHTTP(reqHealth, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	assert.Equal(t, http.StatusOK, reqHealth.Code)
+	reqReadyUnloaded := httptest.NewRecorder()
+	unloadedEngine.ServeHTTP(reqReadyUnloaded, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	assert.Equal(t, http.StatusServiceUnavailable, reqReadyUnloaded.Code)
+	assert.Contains(t, reqReadyUnloaded.Body.String(), "verification_snapshot_not_loaded")
+
+	// Strict routes mode without channel admin toggle.
+	t.Setenv("PRODUCT_RELAY_STRICT_ROUTES", "true")
+	t.Setenv("PRODUCT_RELAY_ALLOW_CHANNEL_ADMIN", "")
+	strictEngine := gin.New()
+	SetRouterWithProductRelay(strictEngine, WebAssets{}, product)
+	SetProductRelayRouter(strictEngine, product)
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		status int
+	}{
+		{http.MethodGet, "/healthz", http.StatusOK},
+		{http.MethodGet, "/readyz", http.StatusOK},
+		{http.MethodGet, "/api/status", http.StatusOK},
+		// Product review & dispatch routes must remain mounted (401 without credentials, never 404).
+		{http.MethodGet, "/api/product-model/calls/call-1", http.StatusUnauthorized},
+		{http.MethodPost, "/api/product-model/calls/call-1/confirm", http.StatusUnauthorized},
+		{http.MethodPost, controller.ProductChatPath, http.StatusUnauthorized},
+		// Unmanaged public relay & self-service routes must be pruned (404).
+		{http.MethodPost, "/v1/chat/completions", http.StatusNotFound},
+		{http.MethodGet, "/v1/models", http.StatusNotFound},
+		{http.MethodPost, "/v1/messages", http.StatusNotFound},
+		{http.MethodPost, "/v1beta/models/gemini-2.0-flash:generateContent", http.StatusNotFound},
+		{http.MethodPost, "/pg/chat/completions", http.StatusNotFound},
+		{http.MethodPost, "/api/user/register", http.StatusNotFound},
+		{http.MethodGet, "/api/oauth/github", http.StatusNotFound},
+		{http.MethodPost, "/api/oauth/state", http.StatusNotFound},
+		{http.MethodPost, "/api/stripe/webhook", http.StatusNotFound},
+		{http.MethodPost, "/api/creem/webhook", http.StatusNotFound},
+		{http.MethodPost, "/api/waffo/webhook", http.StatusNotFound},
+		{http.MethodPost, "/api/waffo-pancake/webhook/test", http.StatusNotFound},
+		{http.MethodPost, "/api/user/epay/notify", http.StatusNotFound},
+		{http.MethodPost, "/api/subscription/epay/notify", http.StatusNotFound},
+		// Channel admin routes remain pruned when toggle is off.
+		{http.MethodGet, "/api/setup", http.StatusNotFound},
+		{http.MethodPost, "/api/user/login", http.StatusNotFound},
+		{http.MethodGet, "/api/channel/", http.StatusNotFound},
+	} {
+		rec := httptest.NewRecorder()
+		strictEngine.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		assert.Equal(t, tc.status, rec.Code, "%s %s", tc.method, tc.path)
+	}
+
+	// Verify /readyz returns 503 when DB is unavailable.
+	savedDB := model.DB
+	model.DB = nil
+	t.Cleanup(func() { model.DB = savedDB })
+	dbDownRec := httptest.NewRecorder()
+	strictEngine.ServeHTTP(dbDownRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	assert.Equal(t, http.StatusServiceUnavailable, dbDownRec.Code)
+	assert.Contains(t, dbDownRec.Body.String(), "database_unavailable")
+	model.DB = savedDB
+
+	// Controlled internal ops toggle keeps /api/setup, /api/user/login, /api/channel/* mounted.
+	t.Setenv("PRODUCT_RELAY_ALLOW_CHANNEL_ADMIN", "true")
+	opsEngine := gin.New()
+	SetRouterWithProductRelay(opsEngine, WebAssets{}, product)
+	SetProductRelayRouter(opsEngine, product)
+
+	setupRec := httptest.NewRecorder()
+	opsEngine.ServeHTTP(setupRec, httptest.NewRequest(http.MethodGet, "/api/setup", nil))
+	assert.Equal(t, http.StatusOK, setupRec.Code, "GET /api/setup should be mounted when PRODUCT_RELAY_ALLOW_CHANNEL_ADMIN=true")
+
+	loginRec := httptest.NewRecorder()
+	opsEngine.ServeHTTP(loginRec, httptest.NewRequest(http.MethodPost, "/api/user/login", strings.NewReader(`{}`)))
+	assert.NotEqual(t, http.StatusNotFound, loginRec.Code, "POST /api/user/login should be mounted when PRODUCT_RELAY_ALLOW_CHANNEL_ADMIN=true")
+
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/channel/"},
+		{http.MethodPost, "/api/channel/"},
+	} {
+		rec := httptest.NewRecorder()
+		opsEngine.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`)))
+		assert.Equal(t, http.StatusUnauthorized, rec.Code, "unauthenticated %s %s must reach AdminAuth when PRODUCT_RELAY_ALLOW_CHANNEL_ADMIN=true", tc.method, tc.path)
+	}
+	// Public relay, SPA fallback, and self-service routes stay pruned even with channel admin toggle enabled.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/"},
+		{http.MethodPost, "/v1/chat/completions"},
+		{http.MethodPost, "/api/user/register"},
+		{http.MethodGet, "/api/oauth/github"},
+		{http.MethodPost, "/api/stripe/webhook"},
+	} {
+		rec := httptest.NewRecorder()
+		opsEngine.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		assert.Equal(t, http.StatusNotFound, rec.Code, "%s %s should stay pruned", tc.method, tc.path)
+	}
+
+	// Non-strict mode preserves legacy router behavior while exposing /healthz and /readyz.
+	t.Setenv("PRODUCT_RELAY_STRICT_ROUTES", "")
+	t.Setenv("PRODUCT_RELAY_CONFIG_FILE", "")
+	t.Setenv("PRODUCT_RELAY_ALLOW_CHANNEL_ADMIN", "")
+	legacyEngine := gin.New()
+	SetRouterWithProductRelay(legacyEngine, WebAssets{}, nil)
+	recLegacyHealth := httptest.NewRecorder()
+	legacyEngine.ServeHTTP(recLegacyHealth, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	assert.Equal(t, http.StatusOK, recLegacyHealth.Code)
+	recLegacyV1 := httptest.NewRecorder()
+	legacyEngine.ServeHTTP(recLegacyV1, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+	assert.Equal(t, http.StatusUnauthorized, recLegacyV1.Code, "legacy /v1 route must stay mounted when strict mode is off")
+}
+
+func TestProductModelMissingIdempotencyKeyReturnsBadRequest(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
+	fixture := newProductRouteFixture(t, channel.Id, "http://127.0.0.1:1", 10)
+	engine := fixture.router(t)
+
+	// Authenticated request missing Idempotency-Key returns 400 invalid_request.
+	missingKeyReq := fixture.request(t, "ignored", relayTestBody, fixture.claims())
+	missingKeyReq.Header.Del("Idempotency-Key")
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, missingKeyReq)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"invalid_request"`)
+
+	// Authenticated request with invalid Idempotency-Key returns 400 invalid_request.
+	invalidKeyReq := fixture.request(t, "bad key with spaces", relayTestBody, fixture.claims())
+	rec = httptest.NewRecorder()
+	engine.ServeHTTP(rec, invalidKeyReq)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"invalid_request"`)
+
+	// Unauthenticated request missing both Authorization and Idempotency-Key still returns 401.
+	unauthReq := fixture.request(t, "ignored", relayTestBody, fixture.claims())
+	unauthReq.Header.Del("Authorization")
+	unauthReq.Header.Del("Idempotency-Key")
+	rec = httptest.NewRecorder()
+	engine.ServeHTTP(rec, unauthReq)
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"invalid_resource_credential"`)
+}
+
+func TestProductModelIncrementalVerificationSyncAndSnapshotFallback(t *testing.T) {
+	newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+
+	const instance3Cred = "fixture-only-instance-credential-00000003"
+	var mu sync.Mutex
+	var mode string
+	var changesAfter []string
+	var snapshotCalls int
+	synced := make(chan struct{}, 4)
+
+	var fixture productRouteFixture
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Huanxi-Contract-Version", service.ProductResourceContract)
+		mu.Lock()
+		currentMode := mode
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/internal/v1/resource-verification/changes":
+			after := r.URL.Query().Get("after")
+			mu.Lock()
+			changesAfter = append(changesAfter, after)
+			mu.Unlock()
+			switch currentMode {
+			case "incremental":
+				switch after {
+				case "1":
+					// Page 1 of 2: add instance-3 and revoke sample-access.
+					payload, _ := common.Marshal(map[string]any{
+						"contractVersion": service.ProductResourceContract,
+						"productId":       "sample-product", "environment": "test", "audience": "model-relay",
+						"fromVersion": 1, "toVersion": 2, "latestVersion": 3,
+						"changes": []map[string]any{
+							{
+								"version": 2, "kind": "instance_upsert",
+								"instance": map[string]any{
+									"runtimeInstanceId": "instance-3", "generation": 1,
+									"credentialSha256": fmt.Sprintf("%x", sha256.Sum256([]byte(instance3Cred))),
+								},
+							},
+						},
+					})
+					_, _ = w.Write(payload)
+				case "2":
+					// Page 2 of 2: revoke sample-access.
+					payload, _ := common.Marshal(map[string]any{
+						"contractVersion": service.ProductResourceContract,
+						"productId":       "sample-product", "environment": "test", "audience": "model-relay",
+						"fromVersion": 2, "toVersion": 3, "latestVersion": 3,
+						"changes": []map[string]any{
+							{
+								"version": 3, "kind": "access_revoke",
+								"revocation": map[string]any{"accessId": "sample-access", "revokedAt": time.Now().UTC()},
+							},
+						},
+					})
+					_, _ = w.Write(payload)
+					select {
+					case synced <- struct{}{}:
+					default:
+					}
+				default:
+					payload, _ := common.Marshal(map[string]any{
+						"contractVersion": service.ProductResourceContract,
+						"productId":       "sample-product", "environment": "test", "audience": "model-relay",
+						"fromVersion": 3, "toVersion": 3, "latestVersion": 3, "changes": []any{},
+					})
+					_, _ = w.Write(payload)
+				}
+			case "snapshot_required":
+				w.WriteHeader(http.StatusConflict)
+				_, _ = io.WriteString(w, `{"error":"snapshot_required"}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		case "/internal/v1/resource-verification/snapshot":
+			mu.Lock()
+			snapshotCalls++
+			mu.Unlock()
+			payload, _ := common.Marshal(map[string]any{
+				"version": 5, "contractVersion": service.ProductResourceContract,
+				"productId": "sample-product", "environment": "test", "audience": "model-relay",
+				"keys": []map[string]any{fixture.verificationKey("test-key", nil)},
+				"instances": []map[string]any{
+					{"runtimeInstanceId": "instance-1", "generation": 1, "credentialSha256": fmt.Sprintf("%x", sha256.Sum256([]byte(testInstanceCredential)))},
+				},
+				"revocations": []map[string]any{
+					{"accessId": "revoked-in-snapshot", "revokedAt": time.Now().UTC()},
+				},
+			})
+			_, _ = w.Write(payload)
+			select {
+			case synced <- struct{}{}:
+			default:
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(peer.Close)
+
+	fixture = newProductRouteFixture(t, 1, peer.URL, 10)
+	// Phase 1: Incremental changes?after=1 -> page 1 (v2) + page 2 (v3), zero /snapshot calls.
+	mu.Lock()
+	mode = "incremental"
+	mu.Unlock()
+	product, err := controller.LoadProductRelay(fixture.configPath, "fixture-metering-key")
+	require.NoError(t, err)
+	ctx, stop := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		product.Run(ctx)
+	}()
+	select {
+	case <-synced:
+	case <-time.After(3 * time.Second):
+		t.Fatal("incremental sync did not complete")
+	}
+	// Wait briefly for storeTrustLocked to finish updating in-memory atomic pointer.
+	engine := gin.New()
+	SetRelayRouter(engine)
+	SetProductRelayRouter(engine, product)
+	require.Eventually(t, func() bool {
+		return fixture.post(t, engine, "revoked-after-changes", "{").Code == http.StatusUnauthorized
+	}, 2*time.Second, 10*time.Millisecond)
+	stop()
+	<-done
+
+	// Verify instance-3 added by incremental change is authorized (reaches body check -> 400, not 401).
+	claims3 := fixture.claims()
+	claims3["accessId"] = "fresh-access"
+	claims3["runtimeInstanceId"] = "instance-3"
+	req3 := fixture.request(t, "inst3", "{", claims3)
+	req3.Header.Set("X-Huanxi-Instance-Credential", instance3Cred)
+	rec3 := httptest.NewRecorder()
+	engine.ServeHTTP(rec3, req3)
+	assert.Equal(t, http.StatusBadRequest, rec3.Code)
+
+	mu.Lock()
+	assert.Equal(t, []string{"1", "2"}, changesAfter)
+	assert.Equal(t, 0, snapshotCalls, "incremental sync must not fetch full snapshot")
+	mode = "snapshot_required"
+	mu.Unlock()
+
+	// Phase 2: 409 snapshot_required on /changes?after=3 must fall back to /snapshot (v5).
+	product2, err := controller.LoadProductRelay(fixture.configPath, "fixture-metering-key")
+	require.NoError(t, err)
+	ctx2, stop2 := context.WithCancel(t.Context())
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		product2.Run(ctx2)
+	}()
+	select {
+	case <-synced:
+	case <-time.After(3 * time.Second):
+		t.Fatal("snapshot fallback sync did not complete")
+	}
+	engine2 := gin.New()
+	SetRelayRouter(engine2)
+	SetProductRelayRouter(engine2, product2)
+	require.Eventually(t, func() bool {
+		revokedClaims := fixture.claims()
+		revokedClaims["accessId"] = "revoked-in-snapshot"
+		rec := httptest.NewRecorder()
+		engine2.ServeHTTP(rec, fixture.request(t, "revoked-v5", "{", revokedClaims))
+		return rec.Code == http.StatusUnauthorized
+	}, 2*time.Second, 10*time.Millisecond)
+	stop2()
+	<-done2
+
+	mu.Lock()
+	assert.Equal(t, 1, snapshotCalls, "409 snapshot_required must fall back to full snapshot")
+	assert.Contains(t, changesAfter, "3")
+	mu.Unlock()
+}
+
+func TestProductModelMultiModelConfigCompatibility(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	channel := h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key")
+	channel.Models = relayTestModel + ",gpt-4o"
+	h.install(t, channel)
+	fixture := newProductRouteFixture(t, channel.Id, "http://127.0.0.1:1", 10)
+
+	// Models-only config (without legacy single model field).
+	cfgModelsOnly, err := common.Marshal(map[string]any{
+		"issuer": "test-resource", "product_id": "sample-product", "environment": "test",
+		"models": []string{relayTestModel, "gpt-4o"}, "channel_id": channel.Id,
+		"max_output_tokens": 64, "trust_file": fixture.trustPath,
+		"billing_url": "http://127.0.0.1:1", "partition_id": "relay-test",
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(fixture.configPath, cfgModelsOnly, 0600))
+	engine := fixture.router(t)
+
+	claimsBoth := fixture.claims()
+	claimsBoth["scope"] = []string{relayTestModel, "gpt-4o", "unconfigured-model"}
+
+	rec1 := httptest.NewRecorder()
+	engine.ServeHTTP(rec1, fixture.request(t, "mm-1", relayTestBody, claimsBoth))
+	require.Equal(t, http.StatusOK, rec1.Code, rec1.Body.String())
+
+	bodyGpt4o := strings.Replace(relayTestBody, relayTestModel, "gpt-4o", 1)
+	rec2 := httptest.NewRecorder()
+	engine.ServeHTTP(rec2, fixture.request(t, "mm-2", bodyGpt4o, claimsBoth))
+	require.Equal(t, http.StatusOK, rec2.Code, rec2.Body.String())
+
+	bodyUnconfigured := strings.Replace(relayTestBody, relayTestModel, "unconfigured-model", 1)
+	rec3 := httptest.NewRecorder()
+	engine.ServeHTTP(rec3, fixture.request(t, "mm-3", bodyUnconfigured, claimsBoth))
+	assert.Equal(t, http.StatusForbidden, rec3.Code)
+
+	// Combined model + models config normalizes cleanly without duplicates.
+	cfgCombined, err := common.Marshal(map[string]any{
+		"issuer": "test-resource", "product_id": "sample-product", "environment": "test",
+		"model": relayTestModel, "models": []string{relayTestModel, "gpt-4o"}, "channel_id": channel.Id,
+		"max_output_tokens": 64, "trust_file": fixture.trustPath,
+		"billing_url": "http://127.0.0.1:1", "partition_id": "relay-test",
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(fixture.configPath, cfgCombined, 0600))
+	combinedEngine := fixture.router(t)
+	rec4 := httptest.NewRecorder()
+	combinedEngine.ServeHTTP(rec4, fixture.request(t, "mm-4", bodyGpt4o, claimsBoth))
+	require.Equal(t, http.StatusOK, rec4.Code, rec4.Body.String())
+
+	// Missing both model and models must be rejected.
+	cfgEmptyModels, err := common.Marshal(map[string]any{
+		"issuer": "test-resource", "product_id": "sample-product", "environment": "test",
+		"channel_id": channel.Id, "max_output_tokens": 64, "trust_file": fixture.trustPath,
+		"billing_url": "http://127.0.0.1:1", "partition_id": "relay-test",
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(fixture.configPath, cfgEmptyModels, 0600))
+	_, err = controller.LoadProductRelay(fixture.configPath, "fixture-metering-key")
+	assert.Error(t, err)
+}
+
+type flushNotifyRecorder struct {
+	*httptest.ResponseRecorder
+	onFlush func()
+}
+
+func (r *flushNotifyRecorder) Flush() {
+	r.ResponseRecorder.Flush()
+	if r.onFlush != nil {
+		r.onFlush()
+	}
+}
+
+func TestProductModelStreamClientDisconnectPersistsTrailingUsage(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
+
+	var ingested []map[string]any
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var batch struct{ Events []map[string]any }
+		if !assert.NoError(t, common.DecodeJsonBody(r.Body, &batch)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		ingested = append(ingested, batch.Events...)
+		var results []map[string]string
+		for _, event := range batch.Events {
+			results = append(results, map[string]string{"eventId": event["eventId"].(string), "status": "posted"})
+		}
+		w.Header().Set("X-Huanxi-Contract-Version", service.ProductResourceContract)
+		ack, _ := common.Marshal(map[string]any{"results": results})
+		_, _ = w.Write(ack)
+	}))
+	t.Cleanup(receiver.Close)
+
+	firstChunkWritten := make(chan struct{})
+	clientDisconnected := make(chan struct{})
+	var upstreamTrailingWriteErr atomic.Pointer[error]
+
+	h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-Request-Id", "provider-disconnect-1")
+		flusher, _ := w.(http.Flusher)
+		// Send two content chunks so the first chunk flushes downstream before disconnect.
+		_, _ = io.WriteString(w, "data: {\"id\":\"chatcmpl-disc\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"id\":\"chatcmpl-disc\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" there\"}}]}\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		<-clientDisconnected
+		// Send trailing finish + usage chunks AFTER downstream client disconnected.
+		_, err1 := io.WriteString(w, "data: {\"id\":\"chatcmpl-disc\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		_, err2 := io.WriteString(w, "data: {\"id\":\"chatcmpl-disc\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":2000,\"total_tokens\":3000}}\n\n")
+		_, err3 := io.WriteString(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		for _, writeErr := range []error{err1, err2, err3} {
+			if writeErr != nil {
+				upstreamTrailingWriteErr.Store(&writeErr)
+				break
+			}
+		}
+	}
+
+	fixture := newProductRouteFixture(t, channel.Id, receiver.URL, 5)
+	engine := fixture.router(t)
+
+	reqCtx, cancelClient := context.WithCancel(t.Context())
+	defer cancelClient()
+	streamBody := strings.TrimSuffix(relayTestBody, "}") + `,"stream":true}`
+	req := fixture.request(t, "stream-disconnect", streamBody, fixture.claims()).WithContext(reqCtx)
+	notifyOnce := sync.OnceFunc(func() { close(firstChunkWritten) })
+	rawRecorder := httptest.NewRecorder()
+	recorder := &flushNotifyRecorder{
+		ResponseRecorder: rawRecorder,
+		onFlush: func() {
+			if strings.Contains(rawRecorder.Body.String(), `"content":"hi"`) {
+				notifyOnce()
+			}
+		},
+	}
+
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		engine.ServeHTTP(recorder, req)
+	}()
+
+	select {
+	case <-firstChunkWritten:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first SSE chunk was not flushed to client")
+	}
+	// Simulate client disconnecting mid-stream before trailing usage arrives.
+	cancelClient()
+	time.Sleep(20 * time.Millisecond)
+	close(clientDisconnected)
+
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stream handler did not finish after client disconnect")
+	}
+
+	assert.Nil(t, upstreamTrailingWriteErr.Load(), "upstream stream must stay open for trailing usage after client disconnect")
+	callID := recorder.Header().Get("X-Product-Call-Id")
+	require.NotEmpty(t, callID)
+	var stored model.ProductModelCall
+	require.NoError(t, model.DB.Take(&stored, "call_id = ?", callID).Error)
+	require.Equal(t, model.ProductCallConfirmed, stored.State, "trailing usage must be persisted as confirmed even after client disconnect")
+	require.NotNil(t, stored.InputTokens)
+	require.NotNil(t, stored.OutputTokens)
+	require.NotNil(t, stored.TotalTokens)
+	assert.EqualValues(t, 1000, *stored.InputTokens)
+	assert.EqualValues(t, 2000, *stored.OutputTokens)
+	assert.EqualValues(t, 3000, *stored.TotalTokens)
+
+	// Flush outbox and confirm the confirmed usage reaches 02 billing.
+	scope := model.ProductCallScope{ProductID: "sample-product", Environment: "test", PartitionID: "relay-test"}
+	reporter, err := service.NewProductUsageReporter(receiver.URL, "fixture-metering-key", scope)
+	require.NoError(t, err)
+	require.NoError(t, reporter.Flush(t.Context()))
+	require.Len(t, ingested, 1)
+	assert.Equal(t, map[string]any{
+		"status": "confirmed", "evidenceRef": "provider-disconnect-1",
+		"inputTokens": float64(1000), "outputTokens": float64(2000),
+	}, ingested[0]["measurement"])
 }

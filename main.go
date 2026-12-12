@@ -227,16 +227,16 @@ func main() {
 	InjectUmamiAnalytics()
 	InjectGoogleAnalytics()
 
-	// 设置路由
-	router.SetRouter(server, router.WebAssets{
-		BuildFS:   buildFS,
-		IndexPage: indexPage,
-	})
 	productRelay, err := controller.LoadProductRelay(os.Getenv("PRODUCT_RELAY_CONFIG_FILE"), os.Getenv("PRODUCT_RELAY_BILLING_TOKEN"))
 	if err != nil {
 		common.FatalLog(common.LogText("failed to initialize product relay: %v", err))
 		return
 	}
+	// 设置路由
+	router.SetRouterWithProductRelay(server, router.WebAssets{
+		BuildFS:   buildFS,
+		IndexPage: indexPage,
+	}, productRelay)
 	router.SetProductRelayRouter(server, productRelay)
 	if productRelay != nil {
 		productContext, stopProduct := context.WithCancel(context.Background())

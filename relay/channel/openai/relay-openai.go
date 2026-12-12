@@ -123,6 +123,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var usage = &dto.Usage{}
 	var lastStreamData string
 	var productMeteringErr error
+	var productClientGone bool
 	var secondLastStreamData string // 保留倒数第二个stream data；部分兼容网关把完整usage放在倒数第二个事件
 	seenStreamToolCalls := make(map[string]struct{})
 	var streamFunctionCallNames []string
@@ -133,10 +134,16 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				productMeteringErr = err
 			}
 		}
-		if lastStreamData != "" {
+		if lastStreamData != "" && !productClientGone {
 			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
-				common.SysLog(common.LogText("error handling stream format: %s", err.Error()))
-				sr.Error(err)
+				if info.ProductAttempt != nil {
+					// Downstream write failed; stop forwarding to the gone client
+					// while draining the bounded upstream window for trailing usage.
+					productClientGone = true
+				} else {
+					common.SysLog(common.LogText("error handling stream format: %s", err.Error()))
+					sr.Error(err)
+				}
 			}
 		}
 		if len(data) > 0 {
@@ -152,6 +159,9 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 					sr.Error(err)
 				}
 			}
+		}
+		if info.ProductAttempt != nil && (productClientGone || c.Request.Context().Err() != nil) && info.ProductAttempt.Usage != nil {
+			sr.Done()
 		}
 	})
 

@@ -73,6 +73,16 @@ type ProductModelAllocation struct {
 	Admitted int64  `gorm:"not null"`
 }
 
+// FindProductModelCall looks up a previously recorded call by its derived ID.
+func FindProductModelCall(ctx context.Context, callID string) (ProductModelCall, bool, error) {
+	var stored ProductModelCall
+	err := DB.WithContext(ctx).Take(&stored, "call_id = ?", callID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return ProductModelCall{}, false, nil
+	}
+	return stored, err == nil, err
+}
+
 // BeginProductModelCall reserves the call and one admission in the same
 // transaction. The stored attempt identifies the winning replica.
 func BeginProductModelCall(ctx context.Context, candidate ProductModelCall, allocationKey string, maxCalls int64) (ProductModelCall, bool, error) {

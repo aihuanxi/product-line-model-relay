@@ -382,8 +382,12 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	}
 	logger.LogDebug(c, "fullRequestURL: %s", common.SanitizeURLForLog(fullRequestURL))
 	ctx := context.Background()
-	if info.ProductAttempt != nil {
-		ctx = c.Request.Context()
+	if attempt := info.ProductAttempt; attempt != nil {
+		if attempt.UpstreamContext != nil {
+			ctx = attempt.UpstreamContext
+		} else {
+			ctx = c.Request.Context()
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, c.Request.Method, fullRequestURL, requestBody)
 	if err != nil {
