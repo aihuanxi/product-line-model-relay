@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
@@ -631,6 +632,10 @@ func (f productRouteFixture) claims() jwt.MapClaims {
 }
 
 func (f productRouteFixture) request(t *testing.T, key, body string, claims jwt.MapClaims, changes ...func(*jwt.Token)) *http.Request {
+	return f.requestPath(t, controller.ProductChatPath, key, body, claims, changes...)
+}
+
+func (f productRouteFixture) requestPath(t *testing.T, path, key, body string, claims jwt.MapClaims, changes ...func(*jwt.Token)) *http.Request {
 	t.Helper()
 	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims)
 	token.Header["kid"] = "test-key"
@@ -640,7 +645,7 @@ func (f productRouteFixture) request(t *testing.T, key, body string, claims jwt.
 	}
 	signed, err := token.SignedString(f.signingKey)
 	require.NoError(t, err)
-	req := httptest.NewRequest(http.MethodPost, controller.ProductChatPath+"?key=fixture-query", strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, path+"?key=fixture-query", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+signed)
 	req.Header.Set("Idempotency-Key", key)
@@ -662,8 +667,13 @@ func (f productRouteFixture) router(t *testing.T) *gin.Engine {
 
 func (f productRouteFixture) post(t *testing.T, engine *gin.Engine, key, body string) *httptest.ResponseRecorder {
 	t.Helper()
+	return f.postPath(t, engine, controller.ProductChatPath, key, body)
+}
+
+func (f productRouteFixture) postPath(t *testing.T, engine *gin.Engine, path, key, body string) *httptest.ResponseRecorder {
+	t.Helper()
 	response := httptest.NewRecorder()
-	engine.ServeHTTP(response, f.request(t, key, body, f.claims()))
+	engine.ServeHTTP(response, f.requestPath(t, path, key, body, f.claims()))
 	return response
 }
 
@@ -872,8 +882,10 @@ func TestProductModelHealthAndStrictRoutePruning(t *testing.T) {
 		{http.MethodGet, "/api/product-model/calls/call-1", http.StatusUnauthorized},
 		{http.MethodPost, "/api/product-model/calls/call-1/confirm", http.StatusUnauthorized},
 		{http.MethodPost, controller.ProductChatPath, http.StatusUnauthorized},
+		{http.MethodPost, controller.ProductResponsesPath, http.StatusUnauthorized},
 		// Unmanaged public relay & self-service routes must be pruned (404).
 		{http.MethodPost, "/v1/chat/completions", http.StatusNotFound},
+		{http.MethodPost, "/v1/responses", http.StatusNotFound},
 		{http.MethodGet, "/v1/models", http.StatusNotFound},
 		{http.MethodPost, "/v1/messages", http.StatusNotFound},
 		{http.MethodPost, "/v1beta/models/gemini-2.0-flash:generateContent", http.StatusNotFound},
@@ -1362,4 +1374,555 @@ func TestProductModelStreamClientDisconnectPersistsTrailingUsage(t *testing.T) {
 		"status": "confirmed", "evidenceRef": "provider-disconnect-1",
 		"inputTokens": float64(1000), "outputTokens": float64(2000),
 	}, ingested[0]["measurement"])
+}
+
+const (
+	responsesTestBody  = `{"model":"` + relayTestModel + `","input":"hello there"}`
+	responsesReplyJSON = `{"id":"resp_1","object":"response","created_at":1730000000,"status":"completed","model":"gpt-4o-mini","output":[{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"hi from responses"}]}],"usage":{"input_tokens":120,"output_tokens":45,"total_tokens":165}}`
+	responsesStreamSSE = "event: response.created\n" +
+		"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_stream_1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"gpt-4o-mini\"}}\n\n" +
+		"event: response.output_text.delta\n" +
+		"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n" +
+		"event: response.completed\n" +
+		"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream_1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"gpt-4o-mini\",\"usage\":{\"input_tokens\":80,\"output_tokens\":25,\"total_tokens\":105}}}\n\n"
+	responsesIncompleteSSE = "event: response.created\n" +
+		"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_inc_1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"gpt-4o-mini\"}}\n\n" +
+		"event: response.output_text.delta\n" +
+		"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n" +
+		"event: response.incomplete\n" +
+		"data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_inc_1\",\"object\":\"response\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"model\":\"gpt-4o-mini\",\"usage\":{\"input_tokens\":50,\"output_tokens\":64,\"total_tokens\":114}}}\n\n"
+)
+
+func TestProductModelResponsesEndToEndAndValidation(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	channel := h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key")
+	// Enable channel-level passthrough to prove product Responses disables passthrough and enforces max_output_tokens.
+	channel.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+	h.install(t, channel)
+
+	var seenMu sync.Mutex
+	seen := make(map[string]map[string]any)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/internal/v1/usage:ingest", r.URL.Path)
+		var batch struct{ Events []map[string]any }
+		if !assert.NoError(t, common.DecodeJsonBody(r.Body, &batch)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		seenMu.Lock()
+		defer seenMu.Unlock()
+		var results []map[string]string
+		for _, event := range batch.Events {
+			id := event["eventId"].(string)
+			seen[id] = event
+			status := "pending"
+			if event["measurement"].(map[string]any)["status"] == "confirmed" {
+				status = "posted"
+			}
+			results = append(results, map[string]string{"eventId": id, "status": status})
+		}
+		w.Header().Set("X-Huanxi-Contract-Version", service.ProductResourceContract)
+		ack, _ := common.Marshal(map[string]any{"results": results})
+		_, _ = w.Write(ack)
+	}))
+	t.Cleanup(receiver.Close)
+
+	h.upstream.respond = func(w http.ResponseWriter, attempt int, request capturedRequest) {
+		w.Header().Set("X-Request-Id", fmt.Sprintf("resp-provider-%d", attempt))
+		w.Header().Set("X-Product-Call-Id", "spoofed-call")
+		w.Header().Set("X-Product-Attempt-Id", "spoofed-attempt")
+		switch attempt {
+		case 1:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, responsesReplyJSON)
+		case 2:
+			// Non-streaming without total_tokens (valid when input+output <= MaxInt32).
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"resp_nototal","object":"response","status":"completed","model":"gpt-4o-mini","output":[],"usage":{"input_tokens":30,"output_tokens":12}}`)
+		case 3:
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, responsesStreamSSE)
+		case 4:
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, responsesIncompleteSSE)
+		case 5:
+			// Truncated stream: emits delta then EOF without terminal event or usage.
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cut_1\",\"status\":\"in_progress\",\"model\":\"gpt-4o-mini\"}}\n\n")
+			_, _ = io.WriteString(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"half\"}\n\n")
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, responsesReplyJSON)
+		}
+	}
+
+	fixture := newProductRouteFixture(t, channel.Id, receiver.URL, 10)
+	engine := fixture.router(t)
+
+	// 1. Validation rejections (must not hit upstream).
+	bgTrue := fixture.postPath(t, engine, controller.ProductResponsesPath, "bg-true", `{"model":"`+relayTestModel+`","input":"hi","background":true}`)
+	assert.Equal(t, http.StatusBadRequest, bgTrue.Code, bgTrue.Body.String())
+	assert.Contains(t, bgTrue.Body.String(), `"invalid_request_error"`)
+
+	bgStr := fixture.postPath(t, engine, controller.ProductResponsesPath, "bg-str", `{"model":"`+relayTestModel+`","input":"hi","background":"yes"}`)
+	assert.Equal(t, http.StatusBadRequest, bgStr.Code, bgStr.Body.String())
+
+	disallowedModel := fixture.postPath(t, engine, controller.ProductResponsesPath, "bad-model", `{"model":"other-model","input":"hi"}`)
+	assert.Equal(t, http.StatusForbidden, disallowedModel.Code, disallowedModel.Body.String())
+	assert.Contains(t, disallowedModel.Body.String(), `"model_not_allowed"`)
+
+	oversizedTokens := fixture.postPath(t, engine, controller.ProductResponsesPath, "too-big", `{"model":"`+relayTestModel+`","input":"hi","max_output_tokens":256}`)
+	assert.Equal(t, http.StatusBadRequest, oversizedTokens.Code, oversizedTokens.Body.String())
+
+	zeroTokens := fixture.postPath(t, engine, controller.ProductResponsesPath, "zero-tokens", `{"model":"`+relayTestModel+`","input":"hi","max_output_tokens":0}`)
+	assert.Equal(t, http.StatusBadRequest, zeroTokens.Code, zeroTokens.Body.String())
+	require.Empty(t, h.upstream.captured())
+
+	// 2. Non-streaming success with background:false, default max_output_tokens enforced (64), and idempotent replay.
+	jsonBody := `{"model":"` + relayTestModel + `","input":"hello there","background":false}`
+	jsonResp := fixture.postPath(t, engine, controller.ProductResponsesPath, "resp-json", jsonBody)
+	require.Equal(t, http.StatusOK, jsonResp.Code, jsonResp.Body.String())
+	assert.Contains(t, jsonResp.Body.String(), `"hi from responses"`)
+	jsonCallID := jsonResp.Header().Get("X-Product-Call-Id")
+	jsonAttemptID := jsonResp.Header().Get("X-Product-Attempt-Id")
+	require.NotEmpty(t, jsonCallID)
+	assert.NotEqual(t, "spoofed-call", jsonCallID)
+	assert.NotEqual(t, "spoofed-attempt", jsonAttemptID)
+
+	replay := fixture.postPath(t, engine, controller.ProductResponsesPath, "resp-json", jsonBody)
+	require.Equal(t, http.StatusOK, replay.Code, replay.Body.String())
+	assert.Equal(t, jsonAttemptID, replay.Header().Get("X-Product-Attempt-Id"))
+	assert.Contains(t, replay.Body.String(), `"status":"confirmed"`)
+	assert.Contains(t, replay.Body.String(), `"total_tokens":165`)
+
+	// 3. Non-streaming with background:null and omitted total_tokens in upstream usage.
+	bgNullResp := fixture.postPath(t, engine, controller.ProductResponsesPath, "resp-bg-null", `{"model":"`+relayTestModel+`","input":"hi","background":null,"max_output_tokens":32}`)
+	require.Equal(t, http.StatusOK, bgNullResp.Code, bgNullResp.Body.String())
+	bgNullAttempt := bgNullResp.Header().Get("X-Product-Attempt-Id")
+
+	// 4. Streaming response.completed.
+	streamResp := fixture.postPath(t, engine, controller.ProductResponsesPath, "resp-sse", `{"model":"`+relayTestModel+`","input":"stream me","stream":true}`)
+	require.Equal(t, http.StatusOK, streamResp.Code, streamResp.Body.String())
+	assert.Contains(t, streamResp.Body.String(), "event: response.completed")
+	assert.Contains(t, streamResp.Body.String(), `"delta":"hi"`)
+	streamAttempt := streamResp.Header().Get("X-Product-Attempt-Id")
+
+	// 5. Streaming response.incomplete on max_output_tokens (must NOT be turned into spurious 502).
+	incResp := fixture.postPath(t, engine, controller.ProductResponsesPath, "resp-inc", `{"model":"`+relayTestModel+`","input":"long","stream":true,"max_output_tokens":64}`)
+	require.Equal(t, http.StatusOK, incResp.Code, incResp.Body.String())
+	assert.Contains(t, incResp.Body.String(), "event: response.incomplete")
+	assert.NotContains(t, incResp.Body.String(), "Upstream stream ended before completion")
+	incAttempt := incResp.Header().Get("X-Product-Attempt-Id")
+
+	// 6. Truncated SSE stream -> 502 error frame + pending_review.
+	cutResp := fixture.postPath(t, engine, controller.ProductResponsesPath, "resp-cut", `{"model":"`+relayTestModel+`","input":"cut","stream":true}`)
+	assert.Contains(t, cutResp.Body.String(), "Upstream stream ended before completion")
+	cutAttempt := cutResp.Header().Get("X-Product-Attempt-Id")
+	cutReplay := fixture.postPath(t, engine, controller.ProductResponsesPath, "resp-cut", `{"model":"`+relayTestModel+`","input":"cut","stream":true}`)
+	require.Equal(t, http.StatusOK, cutReplay.Code, cutReplay.Body.String())
+	assert.Contains(t, cutReplay.Body.String(), `"status":"pending_review"`)
+	assert.NotContains(t, cutReplay.Body.String(), `"usage"`)
+
+	// Verify upstream requests hit /v1/responses, stripped client secrets, and enforced max_output_tokens=64 when omitted.
+	captured := h.upstream.captured()
+	require.Len(t, captured, 5)
+	for _, req := range captured {
+		assert.Equal(t, "/v1/responses", req.URL)
+		assert.Equal(t, "Bearer fake-upstream-key", req.Header.Get("Authorization"))
+		for _, hName := range []string{"X-Api-Key", "X-Huanxi-Instance-Credential", "Idempotency-Key", "Cookie"} {
+			assert.Empty(t, req.Header.Get(hName))
+		}
+	}
+	assert.Contains(t, captured[0].Body, `"max_output_tokens":64`)
+	assert.NotContains(t, captured[0].Body, `"background"`)
+	assert.Contains(t, captured[1].Body, `"max_output_tokens":32`)
+
+	// Flush outbox to 02 /internal/v1/usage:ingest and verify every measurement.
+	scope := model.ProductCallScope{ProductID: "sample-product", Environment: "test", PartitionID: "relay-test"}
+	reporter, err := service.NewProductUsageReporter(receiver.URL, "fixture-metering-key", scope)
+	require.NoError(t, err)
+	require.NoError(t, reporter.Flush(t.Context()))
+
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	require.Len(t, seen, 5)
+	assert.Equal(t, map[string]any{"status": "confirmed", "evidenceRef": "resp-provider-1", "inputTokens": float64(120), "outputTokens": float64(45)}, seen["usage-"+jsonAttemptID]["measurement"])
+	assert.Equal(t, map[string]any{"status": "confirmed", "evidenceRef": "resp-provider-2", "inputTokens": float64(30), "outputTokens": float64(12)}, seen["usage-"+bgNullAttempt]["measurement"])
+	assert.Equal(t, map[string]any{"status": "confirmed", "evidenceRef": "resp-provider-3", "inputTokens": float64(80), "outputTokens": float64(25)}, seen["usage-"+streamAttempt]["measurement"])
+	assert.Equal(t, map[string]any{"status": "confirmed", "evidenceRef": "resp-provider-4", "inputTokens": float64(50), "outputTokens": float64(64)}, seen["usage-"+incAttempt]["measurement"])
+	assert.Equal(t, map[string]any{"status": "pending", "reason": "provider_usage_unavailable", "evidenceRef": "resp-provider-5"}, seen["usage-"+cutAttempt]["measurement"])
+}
+
+func TestProductModelResponsesStreamClientDisconnectPersistsTrailingUsage(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
+
+	var ingested []map[string]any
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var batch struct{ Events []map[string]any }
+		if !assert.NoError(t, common.DecodeJsonBody(r.Body, &batch)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		ingested = append(ingested, batch.Events...)
+		var results []map[string]string
+		for _, event := range batch.Events {
+			results = append(results, map[string]string{"eventId": event["eventId"].(string), "status": "posted"})
+		}
+		w.Header().Set("X-Huanxi-Contract-Version", service.ProductResourceContract)
+		ack, _ := common.Marshal(map[string]any{"results": results})
+		_, _ = w.Write(ack)
+	}))
+	t.Cleanup(receiver.Close)
+
+	firstChunkWritten := make(chan struct{})
+	clientDisconnected := make(chan struct{})
+	var upstreamTrailingWriteErr atomic.Pointer[error]
+
+	h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-Request-Id", "resp-disconnect-1")
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_disc_1\",\"status\":\"in_progress\",\"model\":\"gpt-4o-mini\"}}\n\n")
+		_, _ = io.WriteString(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		<-clientDisconnected
+		_, err1 := io.WriteString(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\" there\"}\n\n")
+		_, err2 := io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_disc_1\",\"status\":\"completed\",\"model\":\"gpt-4o-mini\",\"usage\":{\"input_tokens\":210,\"output_tokens\":90,\"total_tokens\":300}}}\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		for _, writeErr := range []error{err1, err2} {
+			if writeErr != nil {
+				upstreamTrailingWriteErr.Store(&writeErr)
+				break
+			}
+		}
+	}
+
+	fixture := newProductRouteFixture(t, channel.Id, receiver.URL, 5)
+	engine := fixture.router(t)
+
+	reqCtx, cancelClient := context.WithCancel(t.Context())
+	defer cancelClient()
+	req := fixture.requestPath(t, controller.ProductResponsesPath, "resp-stream-disc", `{"model":"`+relayTestModel+`","input":"hi","stream":true}`, fixture.claims()).WithContext(reqCtx)
+	notifyOnce := sync.OnceFunc(func() { close(firstChunkWritten) })
+	rawRecorder := httptest.NewRecorder()
+	recorder := &flushNotifyRecorder{
+		ResponseRecorder: rawRecorder,
+		onFlush: func() {
+			if strings.Contains(rawRecorder.Body.String(), `"delta":"hi"`) {
+				notifyOnce()
+			}
+		},
+	}
+
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		engine.ServeHTTP(recorder, req)
+	}()
+
+	select {
+	case <-firstChunkWritten:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first Responses SSE chunk was not flushed to client")
+	}
+	cancelClient()
+	time.Sleep(20 * time.Millisecond)
+	close(clientDisconnected)
+
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Responses stream handler did not finish after client disconnect")
+	}
+
+	assert.Nil(t, upstreamTrailingWriteErr.Load())
+	callID := recorder.Header().Get("X-Product-Call-Id")
+	require.NotEmpty(t, callID)
+	var stored model.ProductModelCall
+	require.NoError(t, model.DB.Take(&stored, "call_id = ?", callID).Error)
+	require.Equal(t, model.ProductCallConfirmed, stored.State)
+	require.NotNil(t, stored.InputTokens)
+	require.NotNil(t, stored.OutputTokens)
+	require.NotNil(t, stored.TotalTokens)
+	assert.EqualValues(t, 210, *stored.InputTokens)
+	assert.EqualValues(t, 90, *stored.OutputTokens)
+	assert.EqualValues(t, 300, *stored.TotalTokens)
+	assert.Equal(t, "resp_disc_1", stored.ProviderReply)
+
+	scope := model.ProductCallScope{ProductID: "sample-product", Environment: "test", PartitionID: "relay-test"}
+	reporter, err := service.NewProductUsageReporter(receiver.URL, "fixture-metering-key", scope)
+	require.NoError(t, err)
+	require.NoError(t, reporter.Flush(t.Context()))
+	require.Len(t, ingested, 1)
+	assert.Equal(t, map[string]any{
+		"status": "confirmed", "evidenceRef": "resp-disconnect-1",
+		"inputTokens": float64(210), "outputTokens": float64(90),
+	}, ingested[0]["measurement"])
+}
+
+func TestProductModelMultiChannelFailoverAndEvidenceIsolation(t *testing.T) {
+	newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+
+	primaryUpstream := newFakeUpstream(t)
+	backupUpstream := newFakeUpstream(t)
+	deadUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := deadUpstream.URL
+	deadUpstream.Close() // Guarantees immediate connection-refused transport error.
+
+	require.NoError(t, model.DB.Where("1 = 1").Delete(&model.Ability{}).Error)
+	require.NoError(t, model.DB.Where("1 = 1").Delete(&model.Channel{}).Error)
+
+	primaryBase := primaryUpstream.URL
+	primaryOrg := "org-primary-only"
+	primaryCh := &model.Channel{
+		Type: constant.ChannelTypeOpenAI, Key: "primary-key", Status: common.ChannelStatusEnabled,
+		Name: "primary", Models: relayTestModel, Group: "default", BaseURL: &primaryBase,
+		OpenAIOrganization: &primaryOrg,
+	}
+	require.NoError(t, primaryCh.Insert())
+
+	backupBase := backupUpstream.URL
+	backupCh := &model.Channel{
+		Type: constant.ChannelTypeOpenAI, Key: "backup-key", Status: common.ChannelStatusEnabled,
+		Name: "backup", Models: relayTestModel, Group: "default", BaseURL: &backupBase,
+	}
+	require.NoError(t, backupCh.Insert())
+
+	deadCh := &model.Channel{
+		Type: constant.ChannelTypeOpenAI, Key: "dead-key", Status: common.ChannelStatusEnabled,
+		Name: "dead", Models: relayTestModel, Group: "default", BaseURL: &deadURL,
+	}
+	require.NoError(t, deadCh.Insert())
+	model.InitChannelCache()
+
+	var ingestedMu sync.Mutex
+	ingestedByEvent := make(map[string]map[string]any)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var batch struct{ Events []map[string]any }
+		if !assert.NoError(t, common.DecodeJsonBody(r.Body, &batch)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		ingestedMu.Lock()
+		defer ingestedMu.Unlock()
+		var results []map[string]string
+		for _, event := range batch.Events {
+			id := event["eventId"].(string)
+			ingestedByEvent[id] = event
+			status := "pending"
+			if event["measurement"].(map[string]any)["status"] == "confirmed" {
+				status = "posted"
+			}
+			results = append(results, map[string]string{"eventId": id, "status": status})
+		}
+		w.Header().Set("X-Huanxi-Contract-Version", service.ProductResourceContract)
+		ack, _ := common.Marshal(map[string]any{"results": results})
+		_, _ = w.Write(ack)
+	}))
+	t.Cleanup(receiver.Close)
+
+	fixture := newProductRouteFixture(t, primaryCh.Id, receiver.URL, 20)
+	writeConfig := func(cfg map[string]any) {
+		t.Helper()
+		data, err := common.Marshal(cfg)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(fixture.configPath, data, 0600))
+	}
+
+	// Config validation: reject invalid channel_ids entries, negative channel_id, or empty list.
+	for _, invalidCfg := range []map[string]any{
+		{"issuer": "test-resource", "product_id": "sample-product", "environment": "test", "model": relayTestModel, "channel_ids": []int{0, backupCh.Id}, "max_output_tokens": 64, "trust_file": fixture.trustPath, "billing_url": receiver.URL, "partition_id": "relay-test"},
+		{"issuer": "test-resource", "product_id": "sample-product", "environment": "test", "model": relayTestModel, "channel_ids": []int{-1}, "max_output_tokens": 64, "trust_file": fixture.trustPath, "billing_url": receiver.URL, "partition_id": "relay-test"},
+		{"issuer": "test-resource", "product_id": "sample-product", "environment": "test", "model": relayTestModel, "channel_id": -2, "channel_ids": []int{backupCh.Id}, "max_output_tokens": 64, "trust_file": fixture.trustPath, "billing_url": receiver.URL, "partition_id": "relay-test"},
+		{"issuer": "test-resource", "product_id": "sample-product", "environment": "test", "model": relayTestModel, "max_output_tokens": 64, "trust_file": fixture.trustPath, "billing_url": receiver.URL, "partition_id": "relay-test"},
+	} {
+		writeConfig(invalidCfg)
+		_, err := controller.LoadProductRelay(fixture.configPath, "fixture-metering-key")
+		assert.Error(t, err)
+	}
+
+	// Configure ordered [primary, backup] with duplicate entry to verify deduplication.
+	writeConfig(map[string]any{
+		"issuer": "test-resource", "product_id": "sample-product", "environment": "test", "model": relayTestModel,
+		"channel_ids": []int{primaryCh.Id, backupCh.Id, primaryCh.Id}, "channel_id": backupCh.Id,
+		"max_output_tokens": 64, "trust_file": fixture.trustPath,
+		"billing_url": receiver.URL, "partition_id": "relay-test", "billing_account_ids": []string{"sample-payer"},
+	})
+	engine := fixture.router(t)
+
+	// Case 1: Primary 403 IP_ACCESS_DENIED (with X-Request-Id & OpenAIOrganization) -> Backup 200 (no X-Request-Id).
+	// Verifies failover, ChannelID == backup, ZERO OpenAI-Organization bleed, ZERO Candidate 0 X-Request-Id bleed.
+	primaryUpstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", "primary-403-req")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"error":{"type":"IP_ACCESS_DENIED","message":"ip blocked"}}`)
+	}
+	backupUpstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		// Intentionally omit X-Request-Id to verify Candidate 0's primary-403-req is wiped from DB and evidenceRef.
+		_, _ = io.WriteString(w, `{"id":"resp_backup_403","object":"response","status":"completed","model":"gpt-4o-mini","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"backup ok"}]}],"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}`)
+	}
+	res403 := fixture.postPath(t, engine, controller.ProductResponsesPath, "fo-403", responsesTestBody)
+	require.Equal(t, http.StatusOK, res403.Code, res403.Body.String())
+	assert.Contains(t, res403.Body.String(), "backup ok")
+	var call403 model.ProductModelCall
+	require.NoError(t, model.DB.Take(&call403, "call_id = ?", res403.Header().Get("X-Product-Call-Id")).Error)
+	assert.Equal(t, model.ProductCallConfirmed, call403.State)
+	assert.Equal(t, backupCh.Id, call403.ChannelID)
+	assert.Empty(t, call403.ProviderRequest, "Candidate 0 X-Request-Id must not bleed into Candidate 1 evidence")
+	assert.Equal(t, "resp_backup_403", call403.ProviderReply)
+
+	require.Len(t, primaryUpstream.captured(), 1)
+	assert.Equal(t, "org-primary-only", primaryUpstream.captured()[0].Header.Get("OpenAI-Organization"))
+	require.Len(t, backupUpstream.captured(), 1)
+	assert.Empty(t, backupUpstream.captured()[0].Header.Get("OpenAI-Organization"), "primary OpenAIOrganization must not leak to backup")
+
+	// Case 2: Primary 503 -> Backup 200 on Chat route.
+	primaryUpstream.reset()
+	backupUpstream.reset()
+	primaryUpstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", "primary-503-req")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":{"type":"server_error","message":"overloaded"}}`)
+	}
+	backupUpstream.respond = func(w http.ResponseWriter, _ int, request capturedRequest) {
+		w.Header().Set("X-Request-Id", "backup-503-ok")
+		writeChat(w, request)
+	}
+	res503 := fixture.post(t, engine, "fo-503-chat", relayTestBody)
+	require.Equal(t, http.StatusOK, res503.Code, res503.Body.String())
+	var call503 model.ProductModelCall
+	require.NoError(t, model.DB.Take(&call503, "call_id = ?", res503.Header().Get("X-Product-Call-Id")).Error)
+	assert.Equal(t, model.ProductCallConfirmed, call503.State)
+	assert.Equal(t, backupCh.Id, call503.ChannelID)
+	assert.Equal(t, "backup-503-ok", call503.ProviderRequest)
+
+	// Case 3: Primary 400 -> NO failover (backup receives 0 calls), rejected.
+	primaryUpstream.reset()
+	backupUpstream.reset()
+	primaryUpstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", "primary-400-req")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"type":"invalid_request_error","message":"bad input"}}`)
+	}
+	res400 := fixture.postPath(t, engine, controller.ProductResponsesPath, "fo-400", responsesTestBody)
+	require.Equal(t, http.StatusBadRequest, res400.Code, res400.Body.String())
+	assert.Empty(t, backupUpstream.captured(), "400 must not fail over to backup")
+	var call400 model.ProductModelCall
+	require.NoError(t, model.DB.Take(&call400, "call_id = ?", res400.Header().Get("X-Product-Call-Id")).Error)
+	assert.Equal(t, model.ProductCallRejected, call400.State)
+	assert.Equal(t, primaryCh.Id, call400.ChannelID)
+
+	// Case 4: Primary 502 (ambiguous) + Backup 403 -> pending_review pointing to Primary's ChannelID & evidence.
+	primaryUpstream.reset()
+	backupUpstream.reset()
+	primaryUpstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", "primary-502-ambiguous")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, `{"error":{"type":"server_error","message":"bad gateway"}}`)
+	}
+	backupUpstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", "backup-403-denied")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"error":{"type":"forbidden","message":"denied"}}`)
+	}
+	resAmbig := fixture.postPath(t, engine, controller.ProductResponsesPath, "fo-502-403", responsesTestBody)
+	require.Equal(t, http.StatusForbidden, resAmbig.Code, resAmbig.Body.String())
+	require.Len(t, primaryUpstream.captured(), 1)
+	require.Len(t, backupUpstream.captured(), 1)
+	var callAmbig model.ProductModelCall
+	require.NoError(t, model.DB.Take(&callAmbig, "call_id = ?", resAmbig.Header().Get("X-Product-Call-Id")).Error)
+	assert.Equal(t, model.ProductCallPendingReview, callAmbig.State)
+	assert.Equal(t, primaryCh.Id, callAmbig.ChannelID, "ambiguous primary failure must keep Primary's ChannelID")
+	assert.Equal(t, "primary-502-ambiguous", callAmbig.ProviderRequest, "ambiguous primary failure must restore Primary's ProviderRequest")
+
+	// Case 5: Streaming mid-body failure on Primary -> NO failover to Backup.
+	primaryUpstream.reset()
+	backupUpstream.reset()
+	primaryUpstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-Request-Id", "primary-stream-cut")
+		_, _ = io.WriteString(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_stream_cut\",\"status\":\"in_progress\",\"model\":\"gpt-4o-mini\"}}\n\n")
+		_, _ = io.WriteString(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"chunk1\"}\n\n")
+	}
+	resMidStream := fixture.postPath(t, engine, controller.ProductResponsesPath, "fo-mid-stream", `{"model":"`+relayTestModel+`","input":"hi","stream":true}`)
+	assert.Contains(t, resMidStream.Body.String(), "Upstream stream ended before completion")
+	assert.Empty(t, backupUpstream.captured(), "mid-stream failure after writing bytes must not fail over")
+	var callMidStream model.ProductModelCall
+	require.NoError(t, model.DB.Take(&callMidStream, "call_id = ?", resMidStream.Header().Get("X-Product-Call-Id")).Error)
+	assert.Equal(t, model.ProductCallPendingReview, callMidStream.State)
+	assert.Equal(t, primaryCh.Id, callMidStream.ChannelID)
+
+	// Case 6: Streaming request where all candidates fail before writing body -> stale SSE headers cleared before JSON error.
+	primaryUpstream.reset()
+	backupUpstream.reset()
+	primaryUpstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":{"type":"server_error","message":"primary down"}}`)
+	}
+	backupUpstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":{"type":"server_error","message":"backup down"}}`)
+	}
+	resAllFailStream := fixture.postPath(t, engine, controller.ProductResponsesPath, "fo-stream-all-fail", `{"model":"`+relayTestModel+`","input":"hi","stream":true}`)
+	require.Equal(t, http.StatusServiceUnavailable, resAllFailStream.Code, resAllFailStream.Body.String())
+	assert.Equal(t, "application/json; charset=utf-8", resAllFailStream.Header().Get("Content-Type"))
+	for _, stale := range []string{"Cache-Control", "Connection", "Transfer-Encoding", "X-Accel-Buffering"} {
+		assert.Empty(t, resAllFailStream.Header().Get(stale), "stale SSE header %s must be cleared before JSON error", stale)
+	}
+
+	// Case 7: Primary connection-refused transport error -> Backup 200, ChannelID == backup.
+	backupUpstream.reset()
+	backupUpstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", "backup-connrefused-ok")
+		_, _ = io.WriteString(w, responsesReplyJSON)
+	}
+	writeConfig(map[string]any{
+		"issuer": "test-resource", "product_id": "sample-product", "environment": "test", "model": relayTestModel,
+		"channel_ids": []int{deadCh.Id, backupCh.Id},
+		"max_output_tokens": 64, "trust_file": fixture.trustPath,
+		"billing_url": receiver.URL, "partition_id": "relay-test", "billing_account_ids": []string{"sample-payer"},
+	})
+	deadEngine := fixture.router(t)
+	resConnRefused := fixture.postPath(t, deadEngine, controller.ProductResponsesPath, "fo-conn-refused", responsesTestBody)
+	require.Equal(t, http.StatusOK, resConnRefused.Code, resConnRefused.Body.String())
+	var callConnRefused model.ProductModelCall
+	require.NoError(t, model.DB.Take(&callConnRefused, "call_id = ?", resConnRefused.Header().Get("X-Product-Call-Id")).Error)
+	assert.Equal(t, model.ProductCallConfirmed, callConnRefused.State)
+	assert.Equal(t, backupCh.Id, callConnRefused.ChannelID)
+	assert.Equal(t, "backup-connrefused-ok", callConnRefused.ProviderRequest)
+
+	// Flush outbox and confirm Case 1's evidenceRef uses backup's reply ID (no Candidate 0 bleed).
+	scope := model.ProductCallScope{ProductID: "sample-product", Environment: "test", PartitionID: "relay-test"}
+	reporter, err := service.NewProductUsageReporter(receiver.URL, "fixture-metering-key", scope)
+	require.NoError(t, err)
+	require.NoError(t, reporter.Flush(t.Context()))
+
+	ingestedMu.Lock()
+	defer ingestedMu.Unlock()
+	require.Contains(t, ingestedByEvent, "usage-"+call403.AttemptID)
+	assert.Equal(t, map[string]any{
+		"status": "confirmed", "evidenceRef": "resp_backup_403",
+		"inputTokens": float64(11), "outputTokens": float64(7),
+	}, ingestedByEvent["usage-"+call403.AttemptID]["measurement"])
+	require.Contains(t, ingestedByEvent, "usage-"+callAmbig.AttemptID)
+	assert.Equal(t, map[string]any{
+		"status": "pending", "reason": "provider_usage_unavailable", "evidenceRef": "primary-502-ambiguous",
+	}, ingestedByEvent["usage-"+callAmbig.AttemptID]["measurement"])
 }
