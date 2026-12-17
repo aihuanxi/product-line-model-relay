@@ -14,6 +14,7 @@ import (
 
 func SetProductRelayRouter(router *gin.Engine, productRelay *controller.ProductRelay) {
 	router.POST(controller.ProductChatPath, middleware.RouteTag("relay"), middleware.SystemPerformanceCheck(), productRelay.Chat)
+	router.POST(controller.ProductResponsesPath, middleware.RouteTag("relay"), middleware.SystemPerformanceCheck(), productRelay.Responses)
 }
 
 func SetRelayRouter(router *gin.Engine) {

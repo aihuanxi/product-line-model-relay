@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -62,6 +63,18 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 
 	if resp != nil {
 		httpResp = resp.(*http.Response)
+		info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
+		if attempt := info.ProductAttempt; attempt != nil {
+			httpResp.Header.Del(relaycommon.ProductCallIDHeader)
+			httpResp.Header.Del(relaycommon.ProductAttemptIDHeader)
+			attempt.UpstreamStatus = httpResp.StatusCode
+			attempt.ProviderRequest = httpResp.Header.Get("X-Request-Id")
+			if attempt.ProviderRequest != "" {
+				if err := attempt.SaveEvidence(); err != nil {
+					logger.LogError(c, "failed to persist product provider request ID")
+				}
+			}
+		}
 
 		if httpResp.StatusCode != http.StatusOK {
 			newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
@@ -76,6 +89,9 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 		// reset status code 重置状态码
 		service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 		return newAPIError
+	}
+	if info.ProductAttempt != nil {
+		return nil
 	}
 
 	usageDto := usage.(*dto.Usage)

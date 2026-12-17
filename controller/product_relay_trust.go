@@ -40,6 +40,7 @@ type productRelayConfig struct {
 	Model             string   `json:"model"`
 	Models            []string `json:"models"`
 	ChannelID         int      `json:"channel_id"`
+	ChannelIDs        []int    `json:"channel_ids"`
 	MaxOutputTokens   uint     `json:"max_output_tokens"`
 	TrustFile         string   `json:"trust_file"`
 	BillingURL        string   `json:"billing_url"`
@@ -173,8 +174,23 @@ func LoadProductRelay(path, serviceToken string) (*ProductRelay, error) {
 			allowedModels = append(allowedModels, m)
 		}
 	}
+	if cfg.ChannelID < 0 {
+		return nil, errors.New("incomplete or invalid product relay configuration")
+	}
+	channelIDs := make([]int, 0, len(cfg.ChannelIDs)+1)
+	for _, id := range cfg.ChannelIDs {
+		if id <= 0 {
+			return nil, errors.New("incomplete or invalid product relay configuration")
+		}
+		if !slices.Contains(channelIDs, id) {
+			channelIDs = append(channelIDs, id)
+		}
+	}
+	if cfg.ChannelID > 0 && !slices.Contains(channelIDs, cfg.ChannelID) {
+		channelIDs = append(channelIDs, cfg.ChannelID)
+	}
 	if cfg.Issuer == "" || !validProductID(cfg.ProductID) || !validProductID(cfg.Environment) ||
-		len(allowedModels) == 0 || cfg.ChannelID <= 0 || cfg.TrustFile == "" ||
+		len(allowedModels) == 0 || len(channelIDs) == 0 || cfg.TrustFile == "" ||
 		cfg.MaxOutputTokens == 0 || helper.ExceedsMaxTokensLimit(&cfg.MaxOutputTokens) ||
 		!validProductID(cfg.PartitionID) ||
 		slices.ContainsFunc(cfg.BillingAccountIDs, func(id string) bool { return !validProductID(id) }) {
@@ -184,6 +200,8 @@ func LoadProductRelay(path, serviceToken string) (*ProductRelay, error) {
 	if r.config.Model == "" {
 		r.config.Model = allowedModels[0]
 	}
+	r.config.ChannelIDs = channelIDs
+	r.config.ChannelID = channelIDs[0]
 	r.reporter, err = service.NewProductUsageReporter(cfg.BillingURL, serviceToken, model.ProductCallScope{
 		ProductID: cfg.ProductID, Environment: cfg.Environment, PartitionID: cfg.PartitionID,
 	})

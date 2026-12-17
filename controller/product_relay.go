@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
@@ -23,16 +24,35 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
 
 const (
 	ProductChatPath           = "/product/v1/chat/completions"
+	ProductResponsesPath      = "/product/v1/responses"
 	productProofHeader        = "X-Huanxi-Instance-Credential"
 	productCallTimeout        = 15 * time.Minute
 	productStreamDrainTimeout = 10 * time.Second
 )
+
+type productPreparedRequest struct {
+	rawToken       string
+	proof          string
+	idempotencyKey string
+	trust          *productRelayTrust
+	grant          *productGrant
+	storage        common.BodyStorage
+	bodyHash       string
+}
+
+type productCandidateSnapshot struct {
+	ChannelID       int
+	ProviderRequest string
+	ProviderReply   string
+	UpstreamModel   string
+}
 
 func validProductID(value string) bool {
 	if len(value) == 0 || len(value) > 128 {
@@ -47,7 +67,19 @@ func validProductID(value string) bool {
 	return true
 }
 
+func clearStaleSSEHeaders(c *gin.Context) {
+	if c == nil || c.Writer == nil || c.Writer.Written() {
+		return
+	}
+	h := c.Writer.Header()
+	h.Del("Cache-Control")
+	h.Del("Connection")
+	h.Del("Transfer-Encoding")
+	h.Del("X-Accel-Buffering")
+}
+
 func productError(c *gin.Context, status int, code, messageKey string) {
+	clearStaleSSEHeaders(c)
 	c.AbortWithStatusJSON(status, gin.H{"error": gin.H{"type": code, "message": i18n.T(c, messageKey)}})
 }
 
@@ -66,10 +98,55 @@ func writeProductReplay(c *gin.Context, call model.ProductModelCall, bodyHash st
 	c.JSON(http.StatusOK, result)
 }
 
-func (r *ProductRelay) Chat(c *gin.Context) {
+func isDefiniteRejectionStatus(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden,
+		http.StatusNotFound, http.StatusUnprocessableEntity, http.StatusTooManyRequests:
+		return true
+	default:
+		return false
+	}
+}
+
+func isRetryableProductFailure(attempt *relaycommon.ProductRelayAttempt, apiErr *types.NewAPIError) bool {
+	if attempt == nil || apiErr == nil {
+		return false
+	}
+	if attempt.UpstreamStatus == 0 {
+		return apiErr.StatusCode == 0 || apiErr.StatusCode >= http.StatusInternalServerError || apiErr.GetErrorCode() == types.ErrorCodeDoRequestFailed
+	}
+	switch attempt.UpstreamStatus {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound,
+		http.StatusRequestTimeout, http.StatusTooManyRequests,
+		http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout,
+		520, 522, 524:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *ProductRelay) selectProductChannels(modelName string) []*model.Channel {
+	candidates := make([]*model.Channel, 0, len(r.config.ChannelIDs))
+	for _, id := range r.config.ChannelIDs {
+		ch, err := model.CacheGetChannel(id)
+		if err != nil || ch == nil {
+			continue
+		}
+		if ch.Status != common.ChannelStatusEnabled || ch.Type != constant.ChannelTypeOpenAI ||
+			!slices.Contains(ch.GetModels(), modelName) || len(ch.GetParamOverride()) != 0 {
+			continue
+		}
+		candidates = append(candidates, ch)
+	}
+	return candidates
+}
+
+func (r *ProductRelay) prepareProductRequest(c *gin.Context, routePath string) (*productPreparedRequest, bool) {
 	if r == nil {
 		RelayNotFound(c)
-		return
+		return nil, false
 	}
 	headers := c.Request.Header
 	auth := headers.Values("Authorization")
@@ -81,33 +158,33 @@ func (r *ProductRelay) Chat(c *gin.Context) {
 	c.Request.URL.RawQuery = ""
 	if len(auth) != 1 || len(proofs) != 1 {
 		productError(c, http.StatusUnauthorized, "invalid_resource_credential", i18n.MsgProductCredentialsRequired)
-		return
+		return nil, false
 	}
 	scheme, rawToken, _ := strings.Cut(auth[0], " ")
 	if !strings.EqualFold(scheme, "Bearer") || rawToken == "" || len(rawToken) > 8192 ||
 		len(proofs[0]) < 32 || len(proofs[0]) > 512 {
 		productError(c, http.StatusUnauthorized, "invalid_resource_credential", i18n.MsgProductInvalidCredential)
-		return
+		return nil, false
 	}
 	trust := r.trust.Load()
 	if trust == nil {
 		productError(c, http.StatusServiceUnavailable, "product_verification_unavailable", i18n.MsgProductVerificationUnavailable)
-		return
+		return nil, false
 	}
 	grant, err := r.authorize(rawToken, proofs[0], trust, time.Now())
 	if err != nil {
 		logger.LogWarn(c, "product relay denied: "+err.Error())
 		productError(c, http.StatusUnauthorized, "invalid_resource_credential", i18n.MsgProductInvalidCredential)
-		return
+		return nil, false
 	}
 	if len(keys) != 1 || !validProductID(keys[0]) {
 		productError(c, http.StatusBadRequest, "invalid_request", i18n.MsgProductIdempotencyKeyRequired)
-		return
+		return nil, false
 	}
 	mediaType, _, err := mime.ParseMediaType(headers.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
 		productError(c, http.StatusUnsupportedMediaType, "unsupported_media_type", i18n.MsgProductMediaType)
-		return
+		return nil, false
 	}
 	storage, err := common.GetBodyStorage(c)
 	if err != nil {
@@ -116,61 +193,54 @@ func (r *ProductRelay) Chat(c *gin.Context) {
 		} else {
 			productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductReadBody)
 		}
-		return
+		return nil, false
 	}
 	reader, err := storage.NewReader()
 	if err != nil {
 		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductReadBody)
-		return
+		return nil, false
 	}
 	digest := sha256.New()
 	_, err = io.Copy(digest, reader)
 	_ = reader.Close()
 	if err != nil {
 		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductReadBody)
-		return
+		return nil, false
 	}
 	bodyHash := hex.EncodeToString(digest.Sum(nil))
 
-	// Keep the ingress path in request logs and give the channel only native chat inputs.
+	// Keep the ingress path in request logs and give the channel only native inputs.
 	upstream := c.Request.Clone(c.Request.Context())
-	upstream.URL = &url.URL{Path: ProductChatPath}
+	upstream.URL = &url.URL{Path: routePath}
 	upstream.RequestURI = upstream.URL.Path
 	upstream.Header = http.Header{"Content-Type": {"application/json"}}
 	upstream.Trailer = nil
 	c.Request = upstream
 
-	request, err := helper.GetAndValidateTextRequest(c, relayconstant.RelayModeChatCompletions)
-	if err != nil {
-		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductInvalidChat)
-		return
-	}
-	if !slices.Contains(r.config.Models, request.Model) || !slices.Contains(grant.Scope, request.Model) {
-		productError(c, http.StatusForbidden, "model_not_allowed", i18n.MsgProductModelScope)
-		return
-	}
-	if request.N != nil && *request.N != 1 {
-		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductSingleCompletion)
-		return
-	}
-	if request.MaxTokens != nil && request.MaxCompletionTokens != nil {
-		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductSingleLimit)
-		return
-	}
-	for _, limit := range []*uint{request.MaxTokens, request.MaxCompletionTokens} {
-		if limit != nil && (*limit == 0 || *limit > r.config.MaxOutputTokens) {
-			productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductOutputLimit)
-			return
-		}
-	}
-	if request.MaxTokens == nil && request.MaxCompletionTokens == nil {
-		request.MaxTokens = &r.config.MaxOutputTokens
-	}
+	return &productPreparedRequest{
+		rawToken:       rawToken,
+		proof:          proofs[0],
+		idempotencyKey: keys[0],
+		trust:          trust,
+		grant:          grant,
+		storage:        storage,
+		bodyHash:       bodyHash,
+	}, true
+}
 
+func (r *ProductRelay) executeProductRelay(
+	c *gin.Context,
+	prep *productPreparedRequest,
+	modelName string,
+	dispatch func(c *gin.Context, attempt *relaycommon.ProductRelayAttempt) (*relaycommon.RelayInfo, *types.NewAPIError),
+) {
+	trust := prep.trust
+	grant := prep.grant
 	admittedAt := time.Now()
 	if latest := r.trust.Load(); latest != trust {
+		var err error
 		trust = latest
-		grant, err = r.authorize(rawToken, proofs[0], trust, admittedAt)
+		grant, err = r.authorize(prep.rawToken, prep.proof, trust, admittedAt)
 		if err != nil {
 			logger.LogWarn(c, "product relay denied: "+err.Error())
 			productError(c, http.StatusUnauthorized, "invalid_resource_credential", i18n.MsgProductInvalidCredential)
@@ -182,7 +252,7 @@ func (r *ProductRelay) Chat(c *gin.Context) {
 		return
 	}
 	deadline := admittedAt.Add(productCallTimeout)
-	callID := sha256.Sum256([]byte(grant.Environment + "\x00" + grant.ProductID + "\x00" + grant.Subject + "\x00" + keys[0]))
+	callID := sha256.Sum256([]byte(grant.Environment + "\x00" + grant.ProductID + "\x00" + grant.Subject + "\x00" + prep.idempotencyKey))
 	callIDHex := hex.EncodeToString(callID[:])
 	allocation, hasAllocation := trust.material.Allocations[grant.BillingAccountID]
 	if !hasAllocation {
@@ -193,7 +263,7 @@ func (r *ProductRelay) Chat(c *gin.Context) {
 			return
 		}
 		if found {
-			writeProductReplay(c, existing, bodyHash, grant)
+			writeProductReplay(c, existing, prep.bodyHash, grant)
 			return
 		}
 		allocation, err = r.ensureAllocation(c.Request.Context(), grant.BillingAccountID)
@@ -207,10 +277,10 @@ func (r *ProductRelay) Chat(c *gin.Context) {
 	allocationKey := sha256.Sum256([]byte(grant.Environment + "\x00" + grant.ProductID + "\x00" + allocation.ID))
 	scope := model.ProductCallScope{ProductID: grant.ProductID, Environment: grant.Environment, PartitionID: r.config.PartitionID}
 	call, chosen, err := model.BeginProductModelCall(c.Request.Context(), model.ProductModelCall{
-		CallID: callIDHex, AttemptID: uuid.NewString(), RequestHash: bodyHash, State: model.ProductCallInFlight,
+		CallID: callIDHex, AttemptID: uuid.NewString(), RequestHash: prep.bodyHash, State: model.ProductCallInFlight,
 		ProductID: grant.ProductID, Environment: grant.Environment, DeliveryScope: scope.Key(), ProductUserID: grant.Subject,
 		WorkspaceID: grant.WorkspaceID, BillingAccountID: grant.BillingAccountID, OrganizationID: grant.OrganizationID, InstanceID: grant.InstanceID,
-		AccessID: grant.AccessID, IssuanceID: grant.ID, AllocationID: allocation.ID, Model: request.Model, ChannelID: r.config.ChannelID,
+		AccessID: grant.AccessID, IssuanceID: grant.ID, AllocationID: allocation.ID, Model: modelName, ChannelID: r.config.ChannelID,
 		CreatedAt:   admittedAt.UnixMilli(),
 		ReviewAfter: deadline.Add(30 * time.Second).Unix(),
 	}, hex.EncodeToString(allocationKey[:]), allocation.AdmissionLimit)
@@ -224,7 +294,7 @@ func (r *ProductRelay) Chat(c *gin.Context) {
 		return
 	}
 	if !chosen {
-		writeProductReplay(c, call, bodyHash, grant)
+		writeProductReplay(c, call, prep.bodyHash, grant)
 		return
 	}
 	c.Header(relaycommon.ProductCallIDHeader, call.CallID)
@@ -241,17 +311,25 @@ func (r *ProductRelay) Chat(c *gin.Context) {
 		DrainTimeout:    productStreamDrainTimeout,
 	}
 	usageSaved := false
+	hadAmbiguousDispatch := false
+	var ambiguousSnapshot productCandidateSnapshot
 	persist := func(state string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if validProductID(attempt.ProviderRequest) {
 			call.ProviderRequest = attempt.ProviderRequest
+		} else {
+			call.ProviderRequest = ""
 		}
 		if validProductID(attempt.ProviderReply) {
 			call.ProviderReply = attempt.ProviderReply
+		} else {
+			call.ProviderReply = ""
 		}
 		if len(attempt.UpstreamModel) <= 255 {
 			call.UpstreamModel = attempt.UpstreamModel
+		} else {
+			call.UpstreamModel = ""
 		}
 		if attempt.Usage != nil {
 			call.InputTokens, call.OutputTokens, call.TotalTokens = &attempt.Usage.InputTokens, &attempt.Usage.OutputTokens, &attempt.Usage.TotalTokens
@@ -276,7 +354,16 @@ func (r *ProductRelay) Chat(c *gin.Context) {
 		state := model.ProductCallPendingReview
 		if attempt.Usage != nil {
 			state = model.ProductCallConfirmed
-		} else if !attempt.Dispatched || slices.Contains([]int{400, 401, 403, 404, 422, 429}, attempt.UpstreamStatus) {
+		} else if hadAmbiguousDispatch {
+			call.ChannelID = ambiguousSnapshot.ChannelID
+			call.ProviderRequest = ""
+			call.ProviderReply = ""
+			call.UpstreamModel = ""
+			attempt.ProviderRequest = ambiguousSnapshot.ProviderRequest
+			attempt.ProviderReply = ambiguousSnapshot.ProviderReply
+			attempt.UpstreamModel = ambiguousSnapshot.UpstreamModel
+			state = model.ProductCallPendingReview
+		} else if !attempt.Dispatched || isDefiniteRejectionStatus(attempt.UpstreamStatus) {
 			state = model.ProductCallRejected
 		}
 		if err := persist(state); err != nil {
@@ -284,28 +371,166 @@ func (r *ProductRelay) Chat(c *gin.Context) {
 		}
 	}()
 
-	channel, err := model.CacheGetChannel(r.config.ChannelID)
-	if err != nil || channel.Status != common.ChannelStatusEnabled || channel.Type != constant.ChannelTypeOpenAI ||
-		!slices.Contains(channel.GetModels(), request.Model) || len(channel.GetParamOverride()) != 0 {
+	candidates := r.selectProductChannels(modelName)
+	if len(candidates) == 0 {
 		productError(c, http.StatusServiceUnavailable, "product_channel_unavailable", i18n.MsgProductChannelUnavailable)
 		return
 	}
-	if apiErr := middleware.SetupContextForSelectedChannel(c, channel, request.Model); apiErr != nil {
-		productError(c, http.StatusServiceUnavailable, "product_channel_unavailable", i18n.MsgProductChannelUnavailable)
-		return
+
+	var lastInfo *relaycommon.RelayInfo
+	var lastErr *types.NewAPIError
+	for i, ch := range candidates {
+		common.SetContextKey(c, constant.ContextKeyChannelOrganization, "")
+		common.SetContextKey(c, constant.ContextKeyChannelMultiKeyIndex, 0)
+		c.Set(common.UpstreamRequestIdKey, "")
+
+		attempt.Dispatched = false
+		attempt.UpstreamStatus = 0
+		attempt.UpstreamModel = ""
+		attempt.ProviderRequest = ""
+		attempt.ProviderReply = ""
+		attempt.Usage = nil
+
+		call.ChannelID = ch.Id
+		call.ProviderRequest = ""
+		call.ProviderReply = ""
+		call.UpstreamModel = ""
+
+		if setupErr := middleware.SetupContextForSelectedChannel(c, ch, modelName); setupErr != nil {
+			if i+1 < len(candidates) && !c.Writer.Written() && attempt.Usage == nil && c.Request.Context().Err() == nil {
+				continue
+			}
+			productError(c, http.StatusServiceUnavailable, "product_channel_unavailable", i18n.MsgProductChannelUnavailable)
+			return
+		}
+
+		info, apiErr := dispatch(c, attempt)
+		if apiErr == nil {
+			return
+		}
+		lastInfo = info
+		lastErr = apiErr
+
+		if attempt.Dispatched && !isDefiniteRejectionStatus(attempt.UpstreamStatus) && !hadAmbiguousDispatch {
+			hadAmbiguousDispatch = true
+			ambiguousSnapshot = productCandidateSnapshot{
+				ChannelID:       ch.Id,
+				ProviderRequest: attempt.ProviderRequest,
+				ProviderReply:   attempt.ProviderReply,
+				UpstreamModel:   attempt.UpstreamModel,
+			}
+		}
+
+		if i+1 < len(candidates) &&
+			!c.Writer.Written() &&
+			attempt.Usage == nil &&
+			c.Request.Context().Err() == nil &&
+			isRetryableProductFailure(attempt, apiErr) {
+			continue
+		}
+		break
 	}
-	info := relaycommon.GenRelayInfoOpenAI(c, request)
-	info.RelayMode = relayconstant.RelayModeChatCompletions
-	info.RequestURLPath = "/v1/chat/completions"
-	info.ProductAttempt = attempt
-	if apiErr := relay.TextHelper(c, info); apiErr != nil {
+
+	if lastErr != nil {
 		if c.Writer.Written() {
-			if info.IsStream {
-				writeRelayStreamError(c, info.RelayFormat, apiErr)
+			if lastInfo != nil && lastInfo.IsStream {
+				writeRelayStreamError(c, lastInfo.RelayFormat, lastErr)
 			}
 			return
 		}
+		clearStaleSSEHeaders(c)
 		c.Header("Content-Type", "application/json; charset=utf-8")
-		c.JSON(apiErr.StatusCode, gin.H{"error": apiErr.ToOpenAIError(common.UpstreamAddresses(c)...)})
+		statusCode := lastErr.StatusCode
+		if statusCode == 0 {
+			statusCode = http.StatusInternalServerError
+		}
+		c.JSON(statusCode, gin.H{"error": lastErr.ToOpenAIError(common.UpstreamAddresses(c)...)})
 	}
+}
+
+func (r *ProductRelay) Chat(c *gin.Context) {
+	prep, ok := r.prepareProductRequest(c, ProductChatPath)
+	if !ok {
+		return
+	}
+
+	request, err := helper.GetAndValidateTextRequest(c, relayconstant.RelayModeChatCompletions)
+	if err != nil {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductInvalidChat)
+		return
+	}
+	if !slices.Contains(r.config.Models, request.Model) || !slices.Contains(prep.grant.Scope, request.Model) {
+		productError(c, http.StatusForbidden, "model_not_allowed", i18n.MsgProductModelScope)
+		return
+	}
+	if request.N != nil && *request.N != 1 {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductSingleCompletion)
+		return
+	}
+	if request.MaxTokens != nil && request.MaxCompletionTokens != nil {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductSingleLimit)
+		return
+	}
+	for _, limit := range []*uint{request.MaxTokens, request.MaxCompletionTokens} {
+		if limit != nil && (*limit == 0 || *limit > r.config.MaxOutputTokens) {
+			productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductOutputLimit)
+			return
+		}
+	}
+	if request.MaxTokens == nil && request.MaxCompletionTokens == nil {
+		limit := r.config.MaxOutputTokens
+		request.MaxTokens = &limit
+	}
+
+	r.executeProductRelay(c, prep, request.Model, func(c *gin.Context, attempt *relaycommon.ProductRelayAttempt) (*relaycommon.RelayInfo, *types.NewAPIError) {
+		info := relaycommon.GenRelayInfoOpenAI(c, request)
+		info.RelayMode = relayconstant.RelayModeChatCompletions
+		info.RequestURLPath = "/v1/chat/completions"
+		info.ProductAttempt = attempt
+		return info, relay.TextHelper(c, info)
+	})
+}
+
+func (r *ProductRelay) Responses(c *gin.Context) {
+	prep, ok := r.prepareProductRequest(c, ProductResponsesPath)
+	if !ok {
+		return
+	}
+
+	bgFields, err := common.ReadBodyJSONFields(prep.storage, "background")
+	if err != nil {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductReadBody)
+		return
+	}
+	if len(bgFields) == 1 && bgFields[0].Exists() && bgFields[0].Type != ojson.False && bgFields[0].Type != ojson.Null {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductBackgroundUnsupported)
+		return
+	}
+
+	request, err := helper.GetAndValidateResponsesRequest(c)
+	if err != nil {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductInvalidResponses)
+		return
+	}
+	if !slices.Contains(r.config.Models, request.Model) || !slices.Contains(prep.grant.Scope, request.Model) {
+		productError(c, http.StatusForbidden, "model_not_allowed", i18n.MsgProductModelScope)
+		return
+	}
+	if request.MaxOutputTokens != nil {
+		if *request.MaxOutputTokens == 0 || *request.MaxOutputTokens > r.config.MaxOutputTokens {
+			productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductOutputLimit)
+			return
+		}
+	} else {
+		limit := r.config.MaxOutputTokens
+		request.MaxOutputTokens = &limit
+	}
+
+	r.executeProductRelay(c, prep, request.Model, func(c *gin.Context, attempt *relaycommon.ProductRelayAttempt) (*relaycommon.RelayInfo, *types.NewAPIError) {
+		info := relaycommon.GenRelayInfoResponses(c, request)
+		info.RelayMode = relayconstant.RelayModeResponses
+		info.RequestURLPath = "/v1/responses"
+		info.ProductAttempt = attempt
+		return info, relay.ResponsesHelper(c, info)
+	})
 }

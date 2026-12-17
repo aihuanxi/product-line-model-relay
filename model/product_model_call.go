@@ -119,7 +119,7 @@ func (call ProductModelCall) RecordProviderEvidence(ctx context.Context) error {
 	return DB.WithContext(ctx).Model(&ProductModelCall{}).
 		Where("call_id = ? AND state = ?", call.CallID, ProductCallInFlight).
 		Updates(map[string]any{
-			"provider_request": call.ProviderRequest, "provider_reply": call.ProviderReply, "upstream_model": call.UpstreamModel,
+			"channel_id": call.ChannelID, "provider_request": call.ProviderRequest, "provider_reply": call.ProviderReply, "upstream_model": call.UpstreamModel,
 		}).Error
 }
 
@@ -133,7 +133,7 @@ func (call ProductModelCall) Finish(ctx context.Context, state string) error {
 		Where("call_id = ? AND state = ?", call.CallID, ProductCallInFlight).
 		Updates(map[string]any{
 			"state": state, "finished_at": now, "deliver_after": due,
-			"provider_request": call.ProviderRequest, "provider_reply": call.ProviderReply, "upstream_model": call.UpstreamModel,
+			"channel_id": call.ChannelID, "provider_request": call.ProviderRequest, "provider_reply": call.ProviderReply, "upstream_model": call.UpstreamModel,
 			"input_tokens": call.InputTokens, "output_tokens": call.OutputTokens, "total_tokens": call.TotalTokens,
 		})
 	if update.Error == nil && update.RowsAffected != 1 {
