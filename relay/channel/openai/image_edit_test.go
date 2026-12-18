@@ -6,6 +6,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -105,4 +106,71 @@ func TestConvertImageEditRequestMultipart(t *testing.T) {
 
 		convertAndReplay(t, c, prompt)
 	})
+}
+
+func TestConvertImageEditRequestArrayOrderHeaderMimeAndSanitize(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	require.NoError(t, writer.WriteField("model", "gpt-image-2"))
+	require.NoError(t, writer.WriteField("prompt", "merge images"))
+
+	// Write image[1] before image[0] to verify deterministic sorted ordering,
+	// with an extensionless blob carrying image/webp and an unsafe filename.
+	h1 := make(textproto.MIMEHeader)
+	h1.Set("Content-Disposition", `form-data; name="image[1]"; filename="blob"`)
+	h1.Set("Content-Type", "image/webp")
+	p1, err := writer.CreatePart(h1)
+	require.NoError(t, err)
+	_, err = p1.Write([]byte("second-image-webp"))
+	require.NoError(t, err)
+
+	h0 := make(textproto.MIMEHeader)
+	h0.Set("Content-Disposition", `form-data; name="image[0]"; filename="a\"b\\c.jpg"`)
+	h0.Set("Content-Type", "application/octet-stream")
+	p0, err := writer.CreatePart(h0)
+	require.NoError(t, err)
+	_, err = p0.Write([]byte("first-image-jpg"))
+	require.NoError(t, err)
+
+	require.NoError(t, writer.Close())
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", &body)
+	c.Request.Header.Set("Content-Type", writer.FormDataContentType())
+	require.NoError(t, c.Request.ParseMultipartForm(32<<20))
+	defer c.Request.MultipartForm.RemoveAll()
+
+	info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeImagesEdits}
+	converted, err := (&Adaptor{}).ConvertImageRequest(c, info, dto.ImageRequest{Model: "gpt-image-2", Prompt: "merge images"})
+	require.NoError(t, err)
+	convertedBody, ok := converted.(*bytes.Buffer)
+	require.True(t, ok)
+
+	replayed := httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(convertedBody.Bytes()))
+	replayed.Header.Set("Content-Type", c.Request.Header.Get("Content-Type"))
+	require.NoError(t, replayed.ParseMultipartForm(32<<20))
+	defer replayed.MultipartForm.RemoveAll()
+
+	files := replayed.MultipartForm.File["image[]"]
+	require.Len(t, files, 2)
+
+	readAll := func(fh *multipart.FileHeader) []byte {
+		f, openErr := fh.Open()
+		require.NoError(t, openErr)
+		defer f.Close()
+		b, readErr := io.ReadAll(f)
+		require.NoError(t, readErr)
+		return b
+	}
+
+	// Sorted: image[0] first, image[1] second.
+	require.Equal(t, []byte("first-image-jpg"), readAll(files[0]))
+	require.Equal(t, "image/jpeg", files[0].Header.Get("Content-Type"))
+	require.Equal(t, "abc.jpg", files[0].Filename)
+
+	require.Equal(t, []byte("second-image-webp"), readAll(files[1]))
+	require.Equal(t, "image/webp", files[1].Header.Get("Content-Type"))
+	require.Equal(t, "blob", files[1].Filename)
 }

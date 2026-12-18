@@ -7,9 +7,11 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,11 +32,15 @@ import (
 )
 
 const (
-	ProductChatPath           = "/product/v1/chat/completions"
-	ProductResponsesPath      = "/product/v1/responses"
-	productProofHeader        = "X-Huanxi-Instance-Credential"
-	productCallTimeout        = 15 * time.Minute
-	productStreamDrainTimeout = 10 * time.Second
+	ProductChatPath              = "/product/v1/chat/completions"
+	ProductResponsesPath         = "/product/v1/responses"
+	ProductImagesGenerationsPath = "/product/v1/images/generations"
+	ProductImagesEditsPath       = "/product/v1/images/edits"
+	maxProductImageN             = 4
+	maxProductEditImages         = 5
+	productProofHeader           = "X-Huanxi-Instance-Credential"
+	productCallTimeout           = 15 * time.Minute
+	productStreamDrainTimeout    = 10 * time.Second
 )
 
 type productPreparedRequest struct {
@@ -45,6 +51,8 @@ type productPreparedRequest struct {
 	grant          *productGrant
 	storage        common.BodyStorage
 	bodyHash       string
+	contentType    string
+	isMultipart    bool
 }
 
 type productCandidateSnapshot struct {
@@ -143,7 +151,7 @@ func (r *ProductRelay) selectProductChannels(modelName string) []*model.Channel 
 	return candidates
 }
 
-func (r *ProductRelay) prepareProductRequest(c *gin.Context, routePath string) (*productPreparedRequest, bool) {
+func (r *ProductRelay) prepareProductRequest(c *gin.Context, routePath string, allowMultipart bool) (*productPreparedRequest, bool) {
 	if r == nil {
 		RelayNotFound(c)
 		return nil, false
@@ -181,9 +189,29 @@ func (r *ProductRelay) prepareProductRequest(c *gin.Context, routePath string) (
 		productError(c, http.StatusBadRequest, "invalid_request", i18n.MsgProductIdempotencyKeyRequired)
 		return nil, false
 	}
-	mediaType, _, err := mime.ParseMediaType(headers.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		productError(c, http.StatusUnsupportedMediaType, "unsupported_media_type", i18n.MsgProductMediaType)
+	mediaType, params, err := mime.ParseMediaType(headers.Get("Content-Type"))
+	var normalizedContentType string
+	isMultipart := false
+	switch {
+	case err == nil && mediaType == "application/json":
+		normalizedContentType = "application/json"
+	case err == nil && allowMultipart && mediaType == "multipart/form-data":
+		if strings.TrimSpace(params["boundary"]) == "" {
+			productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductInvalidImage)
+			return nil, false
+		}
+		normalizedContentType = mime.FormatMediaType("multipart/form-data", params)
+		if normalizedContentType == "" {
+			productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductInvalidImage)
+			return nil, false
+		}
+		isMultipart = true
+	default:
+		msgKey := i18n.MsgProductMediaType
+		if allowMultipart {
+			msgKey = i18n.MsgProductEditMediaType
+		}
+		productError(c, http.StatusUnsupportedMediaType, "unsupported_media_type", msgKey)
 		return nil, false
 	}
 	storage, err := common.GetBodyStorage(c)
@@ -213,7 +241,7 @@ func (r *ProductRelay) prepareProductRequest(c *gin.Context, routePath string) (
 	upstream := c.Request.Clone(c.Request.Context())
 	upstream.URL = &url.URL{Path: routePath}
 	upstream.RequestURI = upstream.URL.Path
-	upstream.Header = http.Header{"Content-Type": {"application/json"}}
+	upstream.Header = http.Header{"Content-Type": {normalizedContentType}}
 	upstream.Trailer = nil
 	c.Request = upstream
 
@@ -225,6 +253,8 @@ func (r *ProductRelay) prepareProductRequest(c *gin.Context, routePath string) (
 		grant:          grant,
 		storage:        storage,
 		bodyHash:       bodyHash,
+		contentType:    normalizedContentType,
+		isMultipart:    isMultipart,
 	}, true
 }
 
@@ -449,7 +479,7 @@ func (r *ProductRelay) executeProductRelay(
 }
 
 func (r *ProductRelay) Chat(c *gin.Context) {
-	prep, ok := r.prepareProductRequest(c, ProductChatPath)
+	prep, ok := r.prepareProductRequest(c, ProductChatPath, false)
 	if !ok {
 		return
 	}
@@ -492,7 +522,7 @@ func (r *ProductRelay) Chat(c *gin.Context) {
 }
 
 func (r *ProductRelay) Responses(c *gin.Context) {
-	prep, ok := r.prepareProductRequest(c, ProductResponsesPath)
+	prep, ok := r.prepareProductRequest(c, ProductResponsesPath, false)
 	if !ok {
 		return
 	}
@@ -532,5 +562,195 @@ func (r *ProductRelay) Responses(c *gin.Context) {
 		info.RequestURLPath = "/v1/responses"
 		info.ProductAttempt = attempt
 		return info, relay.ResponsesHelper(c, info)
+	})
+}
+
+func validateProductImageJSONFields(c *gin.Context, storage common.BodyStorage) bool {
+	fields, err := common.ReadBodyJSONFields(storage, "n", "stream")
+	if err != nil {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductReadBody)
+		return false
+	}
+	if len(fields) >= 1 && fields[0].Exists() && fields[0].Type != ojson.Null {
+		if fields[0].Type != ojson.Number {
+			productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductImageLimit)
+			return false
+		}
+		n, parseErr := strconv.ParseInt(strings.TrimSpace(fields[0].Raw), 10, 64)
+		if parseErr != nil || n < 1 || n > maxProductImageN {
+			productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductImageLimit)
+			return false
+		}
+	}
+	if len(fields) >= 2 && fields[1].Exists() && fields[1].Type != ojson.Null && fields[1].Type != ojson.False {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductImageStreamUnsupported)
+		return false
+	}
+	return true
+}
+
+func validateProductImageMultipartForm(c *gin.Context, form *multipart.Form) bool {
+	if form == nil {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductInvalidImage)
+		return false
+	}
+	if len(form.Value["model"]) > 1 || len(form.Value["n"]) > 1 || len(form.Value["stream"]) > 1 {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductInvalidImage)
+		return false
+	}
+	if vals := form.Value["n"]; len(vals) == 1 {
+		if rawN := strings.TrimSpace(vals[0]); rawN != "" {
+			n, err := strconv.Atoi(rawN)
+			if err != nil || n < 1 || n > maxProductImageN {
+				productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductImageLimit)
+				return false
+			}
+		}
+	}
+	if vals := form.Value["stream"]; len(vals) == 1 {
+		if rawStream := strings.TrimSpace(vals[0]); rawStream != "" {
+			stream, err := strconv.ParseBool(rawStream)
+			if err != nil || stream {
+				productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductImageStreamUnsupported)
+				return false
+			}
+		}
+	}
+
+	var hasSingle, hasArray, hasIndexed bool
+	totalImages := 0
+	for key, files := range form.File {
+		if len(files) == 0 {
+			continue
+		}
+		switch {
+		case key == "image":
+			hasSingle = true
+			totalImages += len(files)
+		case key == "image[]":
+			hasArray = true
+			totalImages += len(files)
+		case strings.HasPrefix(key, "image["):
+			hasIndexed = true
+			totalImages += len(files)
+		}
+	}
+	families := 0
+	if hasSingle {
+		families++
+	}
+	if hasArray {
+		families++
+	}
+	if hasIndexed {
+		families++
+	}
+	if families > 1 {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductInvalidImage)
+		return false
+	}
+	if totalImages < 1 || totalImages > maxProductEditImages {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductImageLimit)
+		return false
+	}
+	return true
+}
+
+func (r *ProductRelay) ImagesGenerations(c *gin.Context) {
+	prep, ok := r.prepareProductRequest(c, ProductImagesGenerationsPath, false)
+	if !ok {
+		return
+	}
+	if !validateProductImageJSONFields(c, prep.storage) {
+		return
+	}
+
+	request, err := helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesGenerations)
+	if err != nil {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductInvalidImage)
+		return
+	}
+	if strings.TrimSpace(request.Model) == "" {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductInvalidImage)
+		return
+	}
+	if !slices.Contains(r.config.Models, request.Model) || !slices.Contains(prep.grant.Scope, request.Model) {
+		productError(c, http.StatusForbidden, "model_not_allowed", i18n.MsgProductModelScope)
+		return
+	}
+	if request.Stream != nil && *request.Stream {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductImageStreamUnsupported)
+		return
+	}
+	if request.N != nil && (*request.N < 1 || *request.N > maxProductImageN) {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductImageLimit)
+		return
+	}
+
+	r.executeProductRelay(c, prep, request.Model, func(c *gin.Context, attempt *relaycommon.ProductRelayAttempt) (*relaycommon.RelayInfo, *types.NewAPIError) {
+		info := relaycommon.GenRelayInfoImage(c, request)
+		info.RelayMode = relayconstant.RelayModeImagesGenerations
+		info.RequestURLPath = "/v1/images/generations"
+		info.ProductAttempt = attempt
+		return info, relay.ImageHelper(c, info)
+	})
+}
+
+func (r *ProductRelay) ImagesEdits(c *gin.Context) {
+	prep, ok := r.prepareProductRequest(c, ProductImagesEditsPath, true)
+	if !ok {
+		return
+	}
+	if !prep.isMultipart && !validateProductImageJSONFields(c, prep.storage) {
+		return
+	}
+
+	request, err := helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesEdits)
+	origMultipartForm := c.Request.MultipartForm
+	if prep.isMultipart {
+		defer func() {
+			if origMultipartForm != nil {
+				_ = origMultipartForm.RemoveAll()
+			}
+			if c.Request != nil && c.Request.MultipartForm != nil && c.Request.MultipartForm != origMultipartForm {
+				_ = c.Request.MultipartForm.RemoveAll()
+			}
+		}()
+	}
+	if err != nil {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductInvalidImage)
+		return
+	}
+	if prep.isMultipart && !validateProductImageMultipartForm(c, origMultipartForm) {
+		return
+	}
+	if strings.TrimSpace(request.Model) == "" {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductInvalidImage)
+		return
+	}
+	if !slices.Contains(r.config.Models, request.Model) || !slices.Contains(prep.grant.Scope, request.Model) {
+		productError(c, http.StatusForbidden, "model_not_allowed", i18n.MsgProductModelScope)
+		return
+	}
+	if request.Stream != nil && *request.Stream {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductImageStreamUnsupported)
+		return
+	}
+	if request.N != nil && (*request.N < 1 || *request.N > maxProductImageN) {
+		productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductImageLimit)
+		return
+	}
+
+	origContentType := prep.contentType
+	r.executeProductRelay(c, prep, request.Model, func(c *gin.Context, attempt *relaycommon.ProductRelayAttempt) (*relaycommon.RelayInfo, *types.NewAPIError) {
+		if prep.isMultipart {
+			c.Request.Header.Set("Content-Type", origContentType)
+			c.Request.MultipartForm = origMultipartForm
+		}
+		info := relaycommon.GenRelayInfoImage(c, request)
+		info.RelayMode = relayconstant.RelayModeImagesEdits
+		info.RequestURLPath = "/v1/images/edits"
+		info.ProductAttempt = attempt
+		return info, relay.ImageHelper(c, info)
 	})
 }

@@ -2,13 +2,16 @@ package openai
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -40,6 +43,14 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
 
+	if info.ProductAttempt != nil {
+		if err := captureProductImageUsage(info.ProductAttempt, responseBody); err != nil {
+			return nil, types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgProductPersistUsage)), types.ErrorCodeBadResponse, http.StatusServiceUnavailable)
+		}
+		service.IOCopyBytesGracefully(c, resp, responseBody)
+		return nil, nil
+	}
+
 	info.UpdateImageCount(openaiImageResponseCount(responseBody))
 
 	// 写入新的 response body
@@ -48,6 +59,52 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 	normalizeOpenAIUsage(&usageResp.Usage)
 	applyUsagePostProcessing(info, &usageResp.Usage, responseBody)
 	return &usageResp.Usage, nil
+}
+
+type productImageUsageCounts struct {
+	Input  *int64 `json:"input_tokens"`
+	Output *int64 `json:"output_tokens"`
+	Total  *int64 `json:"total_tokens"`
+}
+
+// captureProductImageUsage records the provider's image generation ID and exact
+// token counts before the response is delivered to the client.
+func captureProductImageUsage(attempt *relaycommon.ProductRelayAttempt, raw []byte) error {
+	if attempt.Usage != nil {
+		return nil
+	}
+	var replyID string
+	if genID := ojson.GetBytesNoCopy(raw, "data.0.generation_id"); genID.Type == ojson.String {
+		replyID = strings.TrimSpace(genID.String())
+	}
+	newReply := attempt.ProviderReply == "" && replyID != ""
+	if newReply {
+		attempt.ProviderReply = replyID
+	}
+	var counts *productImageUsageCounts
+	if usageRaw := ojson.GetBytesNoCopy(raw, "usage"); usageRaw.IsObject() {
+		var parsed productImageUsageCounts
+		if err := common.Unmarshal([]byte(usageRaw.Raw), &parsed); err == nil {
+			counts = &parsed
+		}
+	}
+	if counts != nil && counts.Input != nil && counts.Output != nil &&
+		*counts.Input >= 0 && *counts.Input <= math.MaxInt32 &&
+		*counts.Output >= 0 && *counts.Output <= math.MaxInt32 {
+		total := *counts.Input + *counts.Output
+		if total <= math.MaxInt32 && (counts.Total == nil || *counts.Total == total) {
+			attempt.Usage = &relaycommon.ProductTokenUsage{
+				InputTokens:  *counts.Input,
+				OutputTokens: *counts.Output,
+				TotalTokens:  total,
+			}
+			return attempt.SaveEvidence()
+		}
+	}
+	if newReply {
+		_ = attempt.SaveEvidence()
+	}
+	return nil
 }
 
 // openaiImageResponseCount counts billable images in an OpenAI-format image

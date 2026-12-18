@@ -1,12 +1,18 @@
 package channel
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -216,4 +222,116 @@ func TestToWebSocketURL(t *testing.T) {
 	} {
 		assert.Equal(t, want, toWebSocketURL(input), input)
 	}
+}
+
+type stubFormAdaptor struct {
+	targetURL string
+}
+
+func (s *stubFormAdaptor) Init(*relaycommon.RelayInfo) {}
+func (s *stubFormAdaptor) GetRequestURL(*relaycommon.RelayInfo) (string, error) {
+	return s.targetURL, nil
+}
+func (s *stubFormAdaptor) SetupRequestHeader(_ *gin.Context, req *http.Header, _ *relaycommon.RelayInfo) error {
+	req.Set("Authorization", "Bearer test-upstream-key")
+	req.Set("Idempotency-Key", "should-be-stripped")
+	req.Set("X-Idempotency-Key", "should-also-be-stripped")
+	return nil
+}
+func (s *stubFormAdaptor) ConvertOpenAIRequest(*gin.Context, *relaycommon.RelayInfo, *dto.GeneralOpenAIRequest) (any, error) {
+	return nil, nil
+}
+func (s *stubFormAdaptor) ConvertRerankRequest(*gin.Context, int, dto.RerankRequest) (any, error) {
+	return nil, nil
+}
+func (s *stubFormAdaptor) ConvertEmbeddingRequest(*gin.Context, *relaycommon.RelayInfo, dto.EmbeddingRequest) (any, error) {
+	return nil, nil
+}
+func (s *stubFormAdaptor) ConvertAudioRequest(*gin.Context, *relaycommon.RelayInfo, dto.AudioRequest) (io.Reader, error) {
+	return nil, nil
+}
+func (s *stubFormAdaptor) ConvertImageRequest(*gin.Context, *relaycommon.RelayInfo, dto.ImageRequest) (any, error) {
+	return nil, nil
+}
+func (s *stubFormAdaptor) ConvertOpenAIResponsesRequest(*gin.Context, *relaycommon.RelayInfo, dto.OpenAIResponsesRequest) (any, error) {
+	return nil, nil
+}
+func (s *stubFormAdaptor) ConvertClaudeRequest(*gin.Context, *relaycommon.RelayInfo, *dto.ClaudeRequest) (any, error) {
+	return nil, nil
+}
+func (s *stubFormAdaptor) ConvertGeminiRequest(*gin.Context, *relaycommon.RelayInfo, *dto.GeminiChatRequest) (any, error) {
+	return nil, nil
+}
+func (s *stubFormAdaptor) DoRequest(*gin.Context, *relaycommon.RelayInfo, io.Reader) (any, error) {
+	return nil, nil
+}
+func (s *stubFormAdaptor) DoResponse(*gin.Context, *http.Response, *relaycommon.RelayInfo) (any, *types.NewAPIError) {
+	return nil, nil
+}
+func (s *stubFormAdaptor) GetModelList() []string { return nil }
+func (s *stubFormAdaptor) GetChannelName() string { return "stub" }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestDoFormRequestProductAttemptHardening(t *testing.T) {
+	service.InitHttpClient()
+	gin.SetMode(gin.TestMode)
+
+	client, err := service.GetHttpClientWithProxySettings("", dto.ChannelSettings{})
+	require.NoError(t, err)
+	origTransport := client.Transport
+	t.Cleanup(func() { client.Transport = origTransport })
+
+	var captured *http.Request
+	client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		captured = req
+		if req.Context().Err() != nil {
+			return nil, req.Context().Err()
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"data":[]}`)),
+		}, nil
+	})
+
+	adaptor := &stubFormAdaptor{targetURL: "https://upstream.example/v1/images/edits"}
+
+	// Product call: uses UpstreamContext, clears req.GetBody even for *bytes.Buffer,
+	// strips Idempotency-Key/X-Idempotency-Key, and sets X-Client-Request-Id.
+	type ctxKey struct{}
+	upstreamCtx := context.WithValue(context.Background(), ctxKey{}, "product-upstream-ctx")
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", nil)
+	c.Request.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+
+	info := &relaycommon.RelayInfo{
+		ChannelMeta: &relaycommon.ChannelMeta{},
+		ProductAttempt: &relaycommon.ProductRelayAttempt{
+			ID:              "attempt-form-123",
+			UpstreamContext: upstreamCtx,
+		},
+	}
+	resp, err := DoFormRequest(adaptor, c, info, bytes.NewBufferString("--abc--"))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.NotNil(t, captured)
+	assert.Nil(t, captured.GetBody, "product multipart POST must clear req.GetBody to prevent HTTP/2 transport retries")
+	assert.Equal(t, "attempt-form-123", captured.Header.Get("X-Client-Request-Id"))
+	assert.Empty(t, captured.Header.Get("Idempotency-Key"))
+	assert.Empty(t, captured.Header.Get("X-Idempotency-Key"))
+	assert.Equal(t, "product-upstream-ctx", captured.Context().Value(ctxKey{}))
+
+	// Non-product call: keeps default context.Background() and replayable GetBody for *bytes.Buffer.
+	captured = nil
+	plainInfo := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+	plainResp, err := DoFormRequest(adaptor, c, plainInfo, bytes.NewBufferString("--abc--"))
+	require.NoError(t, err)
+	defer plainResp.Body.Close()
+	require.NotNil(t, captured)
+	assert.NotNil(t, captured.GetBody)
+	assert.Nil(t, captured.Context().Value(ctxKey{}))
+	assert.Empty(t, captured.Header.Get("X-Client-Request-Id"))
 }

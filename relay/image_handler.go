@@ -10,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -66,7 +67,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	}
 	validateQuantity := false
 
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+	if info.ProductAttempt == nil && (model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled) {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
@@ -189,8 +190,10 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		requestBody = body
 	}
 
-	if billingErr := service.PrepareImageBillingForRequest(c, info, imageCount); billingErr != nil {
-		return billingErr
+	if info.ProductAttempt == nil {
+		if billingErr := service.PrepareImageBillingForRequest(c, info, imageCount); billingErr != nil {
+			return billingErr
+		}
 	}
 
 	statusCodeMappingStr := c.GetString("status_code_mapping")
@@ -202,7 +205,23 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	var httpResp *http.Response
 	if resp != nil {
 		httpResp = resp.(*http.Response)
-		info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
+		if attempt := info.ProductAttempt; attempt != nil {
+			httpResp.Header.Del(relaycommon.ProductCallIDHeader)
+			httpResp.Header.Del(relaycommon.ProductAttemptIDHeader)
+			attempt.UpstreamStatus = httpResp.StatusCode
+			attempt.ProviderRequest = httpResp.Header.Get("X-Request-Id")
+			if attempt.ProviderRequest != "" {
+				if err := attempt.SaveEvidence(); err != nil {
+					logger.LogError(c, "failed to persist product provider request ID")
+				}
+			}
+			if httpResp.StatusCode == http.StatusOK && strings.HasPrefix(strings.ToLower(httpResp.Header.Get("Content-Type")), "text/event-stream") {
+				service.CloseResponseBodyGracefully(httpResp)
+				return types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgProductUnexpectedImageStream)), types.ErrorCodeBadResponse, http.StatusBadGateway)
+			}
+		} else {
+			info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
+		}
 		if httpResp.StatusCode != http.StatusOK {
 			if httpResp.StatusCode == http.StatusCreated && info.ApiType == constant.APITypeReplicate {
 				// replicate channel returns 201 Created when using Prefer: wait, treat it as success.
@@ -221,6 +240,9 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		// reset status code 重置状态码
 		service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 		return newAPIError
+	}
+	if info.ProductAttempt != nil {
+		return nil
 	}
 
 	// The log content shows the settled count: the count the handler derived

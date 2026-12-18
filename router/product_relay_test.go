@@ -1,14 +1,17 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"os"
 	"path/filepath"
 	"strings"
@@ -636,6 +639,10 @@ func (f productRouteFixture) request(t *testing.T, key, body string, claims jwt.
 }
 
 func (f productRouteFixture) requestPath(t *testing.T, path, key, body string, claims jwt.MapClaims, changes ...func(*jwt.Token)) *http.Request {
+	return f.requestRaw(t, path, key, "application/json", []byte(body), claims, changes...)
+}
+
+func (f productRouteFixture) requestRaw(t *testing.T, path, key, contentType string, body []byte, claims jwt.MapClaims, changes ...func(*jwt.Token)) *http.Request {
 	t.Helper()
 	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims)
 	token.Header["kid"] = "test-key"
@@ -645,8 +652,8 @@ func (f productRouteFixture) requestPath(t *testing.T, path, key, body string, c
 	}
 	signed, err := token.SignedString(f.signingKey)
 	require.NoError(t, err)
-	req := httptest.NewRequest(http.MethodPost, path+"?key=fixture-query", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
+	req := httptest.NewRequest(http.MethodPost, path+"?key=fixture-query", bytes.NewReader(body))
+	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Authorization", "Bearer "+signed)
 	req.Header.Set("Idempotency-Key", key)
 	req.Header.Set("X-Huanxi-Instance-Credential", testInstanceCredential)
@@ -883,9 +890,13 @@ func TestProductModelHealthAndStrictRoutePruning(t *testing.T) {
 		{http.MethodPost, "/api/product-model/calls/call-1/confirm", http.StatusUnauthorized},
 		{http.MethodPost, controller.ProductChatPath, http.StatusUnauthorized},
 		{http.MethodPost, controller.ProductResponsesPath, http.StatusUnauthorized},
+		{http.MethodPost, controller.ProductImagesGenerationsPath, http.StatusUnauthorized},
+		{http.MethodPost, controller.ProductImagesEditsPath, http.StatusUnauthorized},
 		// Unmanaged public relay & self-service routes must be pruned (404).
 		{http.MethodPost, "/v1/chat/completions", http.StatusNotFound},
 		{http.MethodPost, "/v1/responses", http.StatusNotFound},
+		{http.MethodPost, "/v1/images/generations", http.StatusNotFound},
+		{http.MethodPost, "/v1/images/edits", http.StatusNotFound},
 		{http.MethodGet, "/v1/models", http.StatusNotFound},
 		{http.MethodPost, "/v1/messages", http.StatusNotFound},
 		{http.MethodPost, "/v1beta/models/gemini-2.0-flash:generateContent", http.StatusNotFound},
@@ -1925,4 +1936,479 @@ func TestProductModelMultiChannelFailoverAndEvidenceIsolation(t *testing.T) {
 	assert.Equal(t, map[string]any{
 		"status": "pending", "reason": "provider_usage_unavailable", "evidenceRef": "primary-502-ambiguous",
 	}, ingestedByEvent["usage-"+callAmbig.AttemptID]["measurement"])
+}
+
+const (
+	novitaImageGenReplyJSON = `{"created":1730000001,"data":[{"b64_json":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=","generation_id":"gen_novita_1"}],"usage":{"input_tokens":14,"output_tokens":196,"total_tokens":210}}`
+	novitaImageNoReqIDJSON  = `{"created":1730000002,"data":[{"b64_json":"iVBORw0KGgo=","generation_id":"gen_novita_reply_only"}],"usage":{"input_tokens":10,"output_tokens":90}}`
+	novitaImageEditReply    = `{"created":1730000003,"data":[{"b64_json":"iVBORw0KGgo=","generation_id":"gen_edit_1"}],"usage":{"input_tokens":42,"output_tokens":196,"total_tokens":238}}`
+)
+
+type multipartFilePart struct {
+	fieldName   string
+	filename    string
+	contentType string
+	data        []byte
+}
+
+func buildMultipartImageBody(t *testing.T, fields [][2]string, files []multipartFilePart) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	for _, kv := range fields {
+		require.NoError(t, writer.WriteField(kv[0], kv[1]))
+	}
+	for _, f := range files {
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, f.fieldName, f.filename))
+		if f.contentType != "" {
+			h.Set("Content-Type", f.contentType)
+		}
+		part, err := writer.CreatePart(h)
+		require.NoError(t, err)
+		_, err = part.Write(f.data)
+		require.NoError(t, err)
+	}
+	require.NoError(t, writer.Close())
+	return buf.Bytes(), writer.FormDataContentType()
+}
+
+func parseCapturedMultipart(t *testing.T, captured capturedRequest) *multipart.Form {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader([]byte(captured.Body)))
+	req.Header.Set("Content-Type", captured.Header.Get("Content-Type"))
+	require.NoError(t, req.ParseMultipartForm(32<<20))
+	t.Cleanup(func() { _ = req.MultipartForm.RemoveAll() })
+	return req.MultipartForm
+}
+
+func readMultipartFileBytes(t *testing.T, fh *multipart.FileHeader) []byte {
+	t.Helper()
+	f, err := fh.Open()
+	require.NoError(t, err)
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	require.NoError(t, err)
+	return data
+}
+
+func TestProductModelImagesGenerationsEndToEndAndValidation(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	channel := h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key")
+	// Prove product image route disables channel-level passthrough.
+	channel.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+	h.install(t, channel)
+
+	var seenMu sync.Mutex
+	seen := make(map[string]map[string]any)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/internal/v1/usage:ingest", r.URL.Path)
+		var batch struct{ Events []map[string]any }
+		if !assert.NoError(t, common.DecodeJsonBody(r.Body, &batch)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		seenMu.Lock()
+		defer seenMu.Unlock()
+		var results []map[string]string
+		for _, event := range batch.Events {
+			id := event["eventId"].(string)
+			seen[id] = event
+			status := "pending"
+			if event["measurement"].(map[string]any)["status"] == "confirmed" {
+				status = "posted"
+			}
+			results = append(results, map[string]string{"eventId": id, "status": status})
+		}
+		w.Header().Set("X-Huanxi-Contract-Version", service.ProductResourceContract)
+		ack, _ := common.Marshal(map[string]any{"results": results})
+		_, _ = w.Write(ack)
+	}))
+	t.Cleanup(receiver.Close)
+
+	h.upstream.respond = func(w http.ResponseWriter, attempt int, _ capturedRequest) {
+		w.Header().Set("X-Product-Call-Id", "spoofed-call")
+		w.Header().Set("X-Product-Attempt-Id", "spoofed-attempt")
+		switch attempt {
+		case 1:
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Request-Id", "req_novita_1")
+			_, _ = io.WriteString(w, novitaImageGenReplyJSON)
+		case 2:
+			// Omit X-Request-Id and total_tokens to verify ProviderReply fallback and sum validation.
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, novitaImageNoReqIDJSON)
+		case 3:
+			// Unexpected upstream SSE response must be rejected 502 before writing any SSE bytes.
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.Header().Set("X-Request-Id", "req_unexpected_sse")
+			_, _ = io.WriteString(w, "event: image_generation.completed\ndata: {\"type\":\"image_generation.completed\",\"b64_json\":\"abc\"}\n\n")
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, novitaImageGenReplyJSON)
+		}
+	}
+
+	fixture := newProductRouteFixture(t, channel.Id, receiver.URL, 10)
+	engine := fixture.router(t)
+
+	// 1. Validation rejections (must not hit upstream).
+	for idx, tc := range []struct {
+		name        string
+		contentType string
+		body        string
+		wantStatus  int
+		wantSubstr  string
+	}{
+		{"n=0", "application/json", `{"model":"` + relayTestModel + `","prompt":"cat","n":0}`, http.StatusBadRequest, `"invalid_request_error"`},
+		{"n=5", "application/json", `{"model":"` + relayTestModel + `","prompt":"cat","n":5}`, http.StatusBadRequest, `"invalid_request_error"`},
+		{"n=float", "application/json", `{"model":"` + relayTestModel + `","prompt":"cat","n":1.5}`, http.StatusBadRequest, `"invalid_request_error"`},
+		{"n=string", "application/json", `{"model":"` + relayTestModel + `","prompt":"cat","n":"1"}`, http.StatusBadRequest, `"invalid_request_error"`},
+		{"stream=true", "application/json", `{"model":"` + relayTestModel + `","prompt":"cat","stream":true}`, http.StatusBadRequest, `"invalid_request_error"`},
+		{"stream=string", "application/json", `{"model":"` + relayTestModel + `","prompt":"cat","stream":"false"}`, http.StatusBadRequest, `"invalid_request_error"`},
+		{"missing model", "application/json", `{"prompt":"cat"}`, http.StatusBadRequest, `"invalid_request_error"`},
+		{"whitespace model", "application/json", `{"model":"   ","prompt":"cat"}`, http.StatusBadRequest, `"invalid_request_error"`},
+		{"disallowed model", "application/json", `{"model":"other-model","prompt":"cat"}`, http.StatusForbidden, `"model_not_allowed"`},
+		{"multipart rejected 415", "multipart/form-data; boundary=abc", "--abc--\r\n", http.StatusUnsupportedMediaType, `"unsupported_media_type"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := fixture.requestRaw(t, controller.ProductImagesGenerationsPath, fmt.Sprintf("img-gen-val-%d", idx), tc.contentType, []byte(tc.body), fixture.claims())
+			engine.ServeHTTP(rec, req)
+			assert.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), tc.wantSubstr)
+		})
+	}
+	require.Empty(t, h.upstream.captured())
+
+	// 2. Successful Novita-shaped generation (n=1, stream=false), confirmed DB state, idempotent replay + 409 conflict.
+	genBody := `{"model":"` + relayTestModel + `","prompt":"a red panda","n":1,"stream":false}`
+	genResp := fixture.postPath(t, engine, controller.ProductImagesGenerationsPath, "img-gen-1", genBody)
+	require.Equal(t, http.StatusOK, genResp.Code, genResp.Body.String())
+	assert.Contains(t, genResp.Body.String(), `"generation_id":"gen_novita_1"`)
+	genCallID := genResp.Header().Get("X-Product-Call-Id")
+	genAttemptID := genResp.Header().Get("X-Product-Attempt-Id")
+	require.NotEmpty(t, genCallID)
+	assert.NotEqual(t, "spoofed-call", genCallID)
+	assert.NotEqual(t, "spoofed-attempt", genAttemptID)
+
+	var genCall model.ProductModelCall
+	require.NoError(t, model.DB.Take(&genCall, "call_id = ?", genCallID).Error)
+	assert.Equal(t, model.ProductCallConfirmed, genCall.State)
+	assert.Equal(t, "req_novita_1", genCall.ProviderRequest)
+	assert.Equal(t, "gen_novita_1", genCall.ProviderReply)
+	require.NotNil(t, genCall.InputTokens)
+	require.NotNil(t, genCall.OutputTokens)
+	require.NotNil(t, genCall.TotalTokens)
+	assert.EqualValues(t, 14, *genCall.InputTokens)
+	assert.EqualValues(t, 196, *genCall.OutputTokens)
+	assert.EqualValues(t, 210, *genCall.TotalTokens)
+
+	replay := fixture.postPath(t, engine, controller.ProductImagesGenerationsPath, "img-gen-1", genBody)
+	require.Equal(t, http.StatusOK, replay.Code, replay.Body.String())
+	assert.Equal(t, genAttemptID, replay.Header().Get("X-Product-Attempt-Id"))
+	assert.Contains(t, replay.Body.String(), `"status":"confirmed"`)
+	assert.Contains(t, replay.Body.String(), `"total_tokens":210`)
+
+	conflict := fixture.postPath(t, engine, controller.ProductImagesGenerationsPath, "img-gen-1", `{"model":"`+relayTestModel+`","prompt":"different"}`)
+	assert.Equal(t, http.StatusConflict, conflict.Code, conflict.Body.String())
+
+	// 3. Uppercase Application/JSON normalization + ProviderReply evidence fallback when X-Request-Id absent.
+	upperRec := httptest.NewRecorder()
+	upperReq := fixture.requestRaw(t, controller.ProductImagesGenerationsPath, "img-gen-2", "Application/JSON; charset=utf-8", []byte(`{"model":"`+relayTestModel+`","prompt":"upper ct","n":4}`), fixture.claims())
+	engine.ServeHTTP(upperRec, upperReq)
+	require.Equal(t, http.StatusOK, upperRec.Code, upperRec.Body.String())
+	upperAttemptID := upperRec.Header().Get("X-Product-Attempt-Id")
+
+	// 4. Unexpected upstream text/event-stream -> 502 Bad Gateway JSON without writing SSE bytes; recorded pending_review.
+	sseRec := fixture.postPath(t, engine, controller.ProductImagesGenerationsPath, "img-gen-sse", `{"model":"`+relayTestModel+`","prompt":"unexpected sse"}`)
+	require.Equal(t, http.StatusBadGateway, sseRec.Code, sseRec.Body.String())
+	assert.NotContains(t, sseRec.Body.String(), "image_generation.completed")
+	assert.Contains(t, sseRec.Header().Get("Content-Type"), "application/json")
+	sseCallID := sseRec.Header().Get("X-Product-Call-Id")
+	sseAttemptID := sseRec.Header().Get("X-Product-Attempt-Id")
+	var sseCall model.ProductModelCall
+	require.NoError(t, model.DB.Take(&sseCall, "call_id = ?", sseCallID).Error)
+	assert.Equal(t, model.ProductCallPendingReview, sseCall.State)
+	assert.Equal(t, "req_unexpected_sse", sseCall.ProviderRequest)
+
+	// Verify upstream requests hit /v1/images/generations with stripped client secrets and X-Client-Request-Id.
+	captured := h.upstream.captured()
+	require.Len(t, captured, 3)
+	assert.Equal(t, genAttemptID, captured[0].Header.Get("X-Client-Request-Id"))
+	for _, req := range captured {
+		assert.Equal(t, "/v1/images/generations", req.URL)
+		assert.Equal(t, "Bearer fake-upstream-key", req.Header.Get("Authorization"))
+		for _, hName := range []string{"X-Api-Key", "X-Huanxi-Instance-Credential", "Idempotency-Key", "Cookie"} {
+			assert.Empty(t, req.Header.Get(hName))
+		}
+	}
+
+	// Flush outbox to 02 and verify all 3 measurements.
+	scope := model.ProductCallScope{ProductID: "sample-product", Environment: "test", PartitionID: "relay-test"}
+	reporter, err := service.NewProductUsageReporter(receiver.URL, "fixture-metering-key", scope)
+	require.NoError(t, err)
+	require.NoError(t, reporter.Flush(t.Context()))
+
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	require.Len(t, seen, 3)
+	assert.Equal(t, map[string]any{"status": "confirmed", "evidenceRef": "req_novita_1", "inputTokens": float64(14), "outputTokens": float64(196)}, seen["usage-"+genAttemptID]["measurement"])
+	assert.Equal(t, map[string]any{"status": "confirmed", "evidenceRef": "gen_novita_reply_only", "inputTokens": float64(10), "outputTokens": float64(90)}, seen["usage-"+upperAttemptID]["measurement"])
+	assert.Equal(t, map[string]any{"status": "pending", "reason": "provider_usage_unavailable", "evidenceRef": "req_unexpected_sse"}, seen["usage-"+sseAttemptID]["measurement"])
+}
+
+func TestProductModelImagesEditsMultipartAndValidation(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
+
+	var seenMu sync.Mutex
+	seen := make(map[string]map[string]any)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var batch struct{ Events []map[string]any }
+		if !assert.NoError(t, common.DecodeJsonBody(r.Body, &batch)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		seenMu.Lock()
+		defer seenMu.Unlock()
+		var results []map[string]string
+		for _, event := range batch.Events {
+			id := event["eventId"].(string)
+			seen[id] = event
+			results = append(results, map[string]string{"eventId": id, "status": "posted"})
+		}
+		w.Header().Set("X-Huanxi-Contract-Version", service.ProductResourceContract)
+		ack, _ := common.Marshal(map[string]any{"results": results})
+		_, _ = w.Write(ack)
+	}))
+	t.Cleanup(receiver.Close)
+
+	h.upstream.respond = func(w http.ResponseWriter, attempt int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", fmt.Sprintf("req_edit_%d", attempt))
+		_, _ = io.WriteString(w, novitaImageEditReply)
+	}
+
+	fixture := newProductRouteFixture(t, channel.Id, receiver.URL, 10)
+	engine := fixture.router(t)
+
+	png1 := []byte("\x89PNG\r\n\x1a\nIMAGE-ONE-BYTES-0123456789")
+	png2 := []byte("\x89PNG\r\n\x1a\nIMAGE-TWO-BYTES-9876543210")
+
+	// 1. Validation rejections (must not hit upstream).
+	sixFiles := make([]multipartFilePart, 6)
+	for i := range sixFiles {
+		sixFiles[i] = multipartFilePart{fieldName: "image[]", filename: fmt.Sprintf("img%d.png", i), contentType: "image/png", data: png1}
+	}
+	for idx, tc := range []struct {
+		name       string
+		fields     [][2]string
+		files      []multipartFilePart
+		wantStatus int
+		wantSubstr string
+	}{
+		{"missing model", [][2]string{{"prompt", "edit"}}, []multipartFilePart{{fieldName: "image", filename: "a.png", contentType: "image/png", data: png1}}, http.StatusBadRequest, `"invalid_request_error"`},
+		{"whitespace model", [][2]string{{"model", "  "}, {"prompt", "edit"}}, []multipartFilePart{{fieldName: "image", filename: "a.png", contentType: "image/png", data: png1}}, http.StatusBadRequest, `"invalid_request_error"`},
+		{"disallowed model", [][2]string{{"model", "other-model"}, {"prompt", "edit"}}, []multipartFilePart{{fieldName: "image", filename: "a.png", contentType: "image/png", data: png1}}, http.StatusForbidden, `"model_not_allowed"`},
+		{"n=0", [][2]string{{"model", relayTestModel}, {"prompt", "edit"}, {"n", "0"}}, []multipartFilePart{{fieldName: "image", filename: "a.png", contentType: "image/png", data: png1}}, http.StatusBadRequest, `"invalid_request_error"`},
+		{"n=5", [][2]string{{"model", relayTestModel}, {"prompt", "edit"}, {"n", "5"}}, []multipartFilePart{{fieldName: "image", filename: "a.png", contentType: "image/png", data: png1}}, http.StatusBadRequest, `"invalid_request_error"`},
+		{"n=invalid", [][2]string{{"model", relayTestModel}, {"prompt", "edit"}, {"n", "abc"}}, []multipartFilePart{{fieldName: "image", filename: "a.png", contentType: "image/png", data: png1}}, http.StatusBadRequest, `"invalid_request_error"`},
+		{"stream=true", [][2]string{{"model", relayTestModel}, {"prompt", "edit"}, {"stream", "true"}}, []multipartFilePart{{fieldName: "image", filename: "a.png", contentType: "image/png", data: png1}}, http.StatusBadRequest, `"invalid_request_error"`},
+		{"stream=1", [][2]string{{"model", relayTestModel}, {"prompt", "edit"}, {"stream", "1"}}, []multipartFilePart{{fieldName: "image", filename: "a.png", contentType: "image/png", data: png1}}, http.StatusBadRequest, `"invalid_request_error"`},
+		{"stream=t", [][2]string{{"model", relayTestModel}, {"prompt", "edit"}, {"stream", "t"}}, []multipartFilePart{{fieldName: "image", filename: "a.png", contentType: "image/png", data: png1}}, http.StatusBadRequest, `"invalid_request_error"`},
+		{"duplicate model", [][2]string{{"model", relayTestModel}, {"model", "other"}, {"prompt", "edit"}}, []multipartFilePart{{fieldName: "image", filename: "a.png", contentType: "image/png", data: png1}}, http.StatusBadRequest, `"invalid_request_error"`},
+		{"duplicate n", [][2]string{{"model", relayTestModel}, {"n", "1"}, {"n", "2"}, {"prompt", "edit"}}, []multipartFilePart{{fieldName: "image", filename: "a.png", contentType: "image/png", data: png1}}, http.StatusBadRequest, `"invalid_request_error"`},
+		{"duplicate stream", [][2]string{{"model", relayTestModel}, {"stream", "false"}, {"stream", "true"}, {"prompt", "edit"}}, []multipartFilePart{{fieldName: "image", filename: "a.png", contentType: "image/png", data: png1}}, http.StatusBadRequest, `"invalid_request_error"`},
+		{"mixed image and image[]", [][2]string{{"model", relayTestModel}, {"prompt", "edit"}}, []multipartFilePart{{fieldName: "image", filename: "a.png", contentType: "image/png", data: png1}, {fieldName: "image[]", filename: "b.png", contentType: "image/png", data: png2}}, http.StatusBadRequest, `"invalid_request_error"`},
+		{"mixed image and image[0]", [][2]string{{"model", relayTestModel}, {"prompt", "edit"}}, []multipartFilePart{{fieldName: "image", filename: "a.png", contentType: "image/png", data: png1}, {fieldName: "image[0]", filename: "b.png", contentType: "image/png", data: png2}}, http.StatusBadRequest, `"invalid_request_error"`},
+		{"mixed image[] and image[0]", [][2]string{{"model", relayTestModel}, {"prompt", "edit"}}, []multipartFilePart{{fieldName: "image[]", filename: "a.png", contentType: "image/png", data: png1}, {fieldName: "image[0]", filename: "b.png", contentType: "image/png", data: png2}}, http.StatusBadRequest, `"invalid_request_error"`},
+		{"zero images", [][2]string{{"model", relayTestModel}, {"prompt", "edit"}, {"image", "not-a-file"}}, nil, http.StatusBadRequest, `"invalid_request_error"`},
+		{"six images", [][2]string{{"model", relayTestModel}, {"prompt", "edit"}}, sixFiles, http.StatusBadRequest, `"invalid_request_error"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, ct := buildMultipartImageBody(t, tc.fields, tc.files)
+			rec := httptest.NewRecorder()
+			req := fixture.requestRaw(t, controller.ProductImagesEditsPath, fmt.Sprintf("edit-val-%d", idx), ct, body, fixture.claims())
+			engine.ServeHTTP(rec, req)
+			assert.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), tc.wantSubstr)
+		})
+	}
+	// Missing boundary -> 400; text/plain -> 415.
+	noBoundaryRec := httptest.NewRecorder()
+	engine.ServeHTTP(noBoundaryRec, fixture.requestRaw(t, controller.ProductImagesEditsPath, "edit-no-boundary", "multipart/form-data", []byte("body"), fixture.claims()))
+	assert.Equal(t, http.StatusBadRequest, noBoundaryRec.Code, noBoundaryRec.Body.String())
+	plainRec := httptest.NewRecorder()
+	engine.ServeHTTP(plainRec, fixture.requestRaw(t, controller.ProductImagesEditsPath, "edit-plain", "text/plain", []byte("body"), fixture.claims()))
+	assert.Equal(t, http.StatusUnsupportedMediaType, plainRec.Code, plainRec.Body.String())
+	require.Empty(t, h.upstream.captured())
+
+	// 2. Valid multipart edit with uppercase Multipart/Form-Data + 2 image[] blobs (including extensionless image/webp).
+	editBody, editCT := buildMultipartImageBody(t,
+		[][2]string{{"model", relayTestModel}, {"prompt", "combine two images"}, {"n", "2"}, {"stream", "false"}},
+		[]multipartFilePart{
+			{fieldName: "image[]", filename: "first.png", contentType: "image/png", data: png1},
+			{fieldName: "image[]", filename: "blob", contentType: "image/webp", data: png2},
+		},
+	)
+	upperEditCT := strings.Replace(editCT, "multipart/form-data", "Multipart/Form-Data", 1)
+	editRec := httptest.NewRecorder()
+	engine.ServeHTTP(editRec, fixture.requestRaw(t, controller.ProductImagesEditsPath, "img-edit-1", upperEditCT, editBody, fixture.claims()))
+	require.Equal(t, http.StatusOK, editRec.Code, editRec.Body.String())
+	editAttemptID := editRec.Header().Get("X-Product-Attempt-Id")
+	require.NotEmpty(t, editAttemptID)
+
+	// Idempotent replay returns confirmed usage without hitting upstream again; different body -> 409.
+	editReplay := httptest.NewRecorder()
+	engine.ServeHTTP(editReplay, fixture.requestRaw(t, controller.ProductImagesEditsPath, "img-edit-1", upperEditCT, editBody, fixture.claims()))
+	require.Equal(t, http.StatusOK, editReplay.Code, editReplay.Body.String())
+	assert.Equal(t, editAttemptID, editReplay.Header().Get("X-Product-Attempt-Id"))
+	assert.Contains(t, editReplay.Body.String(), `"status":"confirmed"`)
+	assert.Contains(t, editReplay.Body.String(), `"total_tokens":238`)
+
+	diffBody, diffCT := buildMultipartImageBody(t,
+		[][2]string{{"model", relayTestModel}, {"prompt", "different prompt"}},
+		[]multipartFilePart{{fieldName: "image", filename: "first.png", contentType: "image/png", data: png1}},
+	)
+	editConflict := httptest.NewRecorder()
+	engine.ServeHTTP(editConflict, fixture.requestRaw(t, controller.ProductImagesEditsPath, "img-edit-1", diffCT, diffBody, fixture.claims()))
+	assert.Equal(t, http.StatusConflict, editConflict.Code, editConflict.Body.String())
+
+	// 3. Valid indexed keys image[1] + image[0] allowed together and forwarded in sorted order.
+	indexedBody, indexedCT := buildMultipartImageBody(t,
+		[][2]string{{"model", relayTestModel}, {"prompt", "indexed order"}},
+		[]multipartFilePart{
+			{fieldName: "image[1]", filename: "second.png", contentType: "image/png", data: png2},
+			{fieldName: "image[0]", filename: "first.png", contentType: "image/png", data: png1},
+		},
+	)
+	indexedRec := httptest.NewRecorder()
+	engine.ServeHTTP(indexedRec, fixture.requestRaw(t, controller.ProductImagesEditsPath, "img-edit-indexed", indexedCT, indexedBody, fixture.claims()))
+	require.Equal(t, http.StatusOK, indexedRec.Code, indexedRec.Body.String())
+
+	// Verify upstream received intact multipart payloads, X-Client-Request-Id, and stripped client headers.
+	captured := h.upstream.captured()
+	require.Len(t, captured, 2)
+
+	assert.Equal(t, "/v1/images/edits", captured[0].URL)
+	assert.Equal(t, editAttemptID, captured[0].Header.Get("X-Client-Request-Id"))
+	assert.Equal(t, "Bearer fake-upstream-key", captured[0].Header.Get("Authorization"))
+	for _, hName := range []string{"X-Api-Key", "X-Huanxi-Instance-Credential", "Idempotency-Key", "X-Idempotency-Key", "Cookie"} {
+		assert.Empty(t, captured[0].Header.Get(hName))
+	}
+	form0 := parseCapturedMultipart(t, captured[0])
+	assert.Equal(t, []string{relayTestModel}, form0.Value["model"])
+	assert.Equal(t, []string{"combine two images"}, form0.Value["prompt"])
+	require.Len(t, form0.File["image[]"], 2)
+	assert.Equal(t, png1, readMultipartFileBytes(t, form0.File["image[]"][0]))
+	assert.Equal(t, "image/png", form0.File["image[]"][0].Header.Get("Content-Type"))
+	assert.Equal(t, png2, readMultipartFileBytes(t, form0.File["image[]"][1]))
+	assert.Equal(t, "image/webp", form0.File["image[]"][1].Header.Get("Content-Type"))
+
+	form1 := parseCapturedMultipart(t, captured[1])
+	require.Len(t, form1.File["image[]"], 2)
+	assert.Equal(t, png1, readMultipartFileBytes(t, form1.File["image[]"][0]), "image[0] must be sorted before image[1]")
+	assert.Equal(t, png2, readMultipartFileBytes(t, form1.File["image[]"][1]))
+
+	// Flush outbox to 02 and confirm measurement.
+	scope := model.ProductCallScope{ProductID: "sample-product", Environment: "test", PartitionID: "relay-test"}
+	reporter, err := service.NewProductUsageReporter(receiver.URL, "fixture-metering-key", scope)
+	require.NoError(t, err)
+	require.NoError(t, reporter.Flush(t.Context()))
+
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	require.Contains(t, seen, "usage-"+editAttemptID)
+	assert.Equal(t, map[string]any{"status": "confirmed", "evidenceRef": "req_edit_1", "inputTokens": float64(42), "outputTokens": float64(196)}, seen["usage-"+editAttemptID]["measurement"])
+}
+
+func TestProductModelImagesEditsMultipartFailover(t *testing.T) {
+	newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+
+	primaryUpstream := newFakeUpstream(t)
+	backupUpstream := newFakeUpstream(t)
+	require.NoError(t, model.DB.Where("1 = 1").Delete(&model.Ability{}).Error)
+	require.NoError(t, model.DB.Where("1 = 1").Delete(&model.Channel{}).Error)
+
+	primaryBase := primaryUpstream.URL
+	primaryOrg := "org-primary-img"
+	primaryCh := &model.Channel{
+		Type: constant.ChannelTypeOpenAI, Key: "primary-key", Status: common.ChannelStatusEnabled,
+		Name: "primary-img", Models: relayTestModel, Group: "default", BaseURL: &primaryBase,
+		OpenAIOrganization: &primaryOrg,
+	}
+	require.NoError(t, primaryCh.Insert())
+
+	backupBase := backupUpstream.URL
+	backupCh := &model.Channel{
+		Type: constant.ChannelTypeOpenAI, Key: "backup-key", Status: common.ChannelStatusEnabled,
+		Name: "backup-img", Models: relayTestModel, Group: "default", BaseURL: &backupBase,
+	}
+	require.NoError(t, backupCh.Insert())
+	model.InitChannelCache()
+
+	primaryUpstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", "primary-edit-503")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":{"type":"server_error","message":"primary overloaded"}}`)
+	}
+	backupUpstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", "backup-edit-ok")
+		_, _ = io.WriteString(w, `{"created":1730000009,"data":[{"b64_json":"iVBORw0KGgo=","generation_id":"gen_edit_backup"}],"usage":{"input_tokens":33,"output_tokens":196,"total_tokens":229}}`)
+	}
+
+	fixture := newProductRouteFixture(t, primaryCh.Id, "http://127.0.0.1:1", 10)
+	cfgData, err := common.Marshal(map[string]any{
+		"issuer": "test-resource", "product_id": "sample-product", "environment": "test", "model": relayTestModel,
+		"channel_ids": []int{primaryCh.Id, backupCh.Id}, "max_output_tokens": 64, "trust_file": fixture.trustPath,
+		"billing_url": "http://127.0.0.1:1", "partition_id": "relay-test", "billing_account_ids": []string{"sample-payer"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(fixture.configPath, cfgData, 0600))
+	engine := fixture.router(t)
+
+	pngA := []byte("\x89PNG\r\n\x1a\nFAILOVER-IMAGE-A-\x00\xff\xfe\xfd")
+	pngB := []byte("\x89PNG\r\n\x1a\nFAILOVER-IMAGE-B-\x01\x02\x03\x04")
+	body, ct := buildMultipartImageBody(t,
+		[][2]string{{"model", relayTestModel}, {"prompt", "failover edit"}},
+		[]multipartFilePart{
+			{fieldName: "image[]", filename: "a.png", contentType: "image/png", data: pngA},
+			{fieldName: "image[]", filename: "b.png", contentType: "image/png", data: pngB},
+		},
+	)
+
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, fixture.requestRaw(t, controller.ProductImagesEditsPath, "img-edit-failover", ct, body, fixture.claims()))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), `"generation_id":"gen_edit_backup"`)
+	attemptID := rec.Header().Get("X-Product-Attempt-Id")
+
+	require.Len(t, primaryUpstream.captured(), 1)
+	require.Len(t, backupUpstream.captured(), 1)
+	assert.Equal(t, "org-primary-img", primaryUpstream.captured()[0].Header.Get("OpenAI-Organization"))
+	assert.Empty(t, backupUpstream.captured()[0].Header.Get("OpenAI-Organization"))
+	assert.Equal(t, attemptID, backupUpstream.captured()[0].Header.Get("X-Client-Request-Id"))
+
+	// Candidate 1 must receive completely intact multipart PNG bytes.
+	backupForm := parseCapturedMultipart(t, backupUpstream.captured()[0])
+	assert.Equal(t, []string{relayTestModel}, backupForm.Value["model"])
+	assert.Equal(t, []string{"failover edit"}, backupForm.Value["prompt"])
+	require.Len(t, backupForm.File["image[]"], 2)
+	assert.Equal(t, pngA, readMultipartFileBytes(t, backupForm.File["image[]"][0]))
+	assert.Equal(t, pngB, readMultipartFileBytes(t, backupForm.File["image[]"][1]))
+
+	var stored model.ProductModelCall
+	require.NoError(t, model.DB.Take(&stored, "call_id = ?", rec.Header().Get("X-Product-Call-Id")).Error)
+	assert.Equal(t, model.ProductCallConfirmed, stored.State)
+	assert.Equal(t, backupCh.Id, stored.ChannelID)
+	assert.Equal(t, "backup-edit-ok", stored.ProviderRequest)
+	assert.Equal(t, "gen_edit_backup", stored.ProviderReply)
+	require.NotNil(t, stored.TotalTokens)
+	assert.EqualValues(t, 229, *stored.TotalTokens)
 }
