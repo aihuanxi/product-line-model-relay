@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -562,16 +564,19 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 				// If not found, check for "image[]" field
 				if imageFiles, exists = mf.File["image[]"]; !exists || len(imageFiles) == 0 {
 					// If still not found, iterate through all fields to find any that start with "image["
-					foundArrayImages := false
+					var arrayKeys []string
 					for fieldName, files := range mf.File {
 						if strings.HasPrefix(fieldName, "image[") && len(files) > 0 {
-							foundArrayImages = true
-							imageFiles = append(imageFiles, files...)
+							arrayKeys = append(arrayKeys, fieldName)
 						}
+					}
+					slices.Sort(arrayKeys)
+					for _, fieldName := range arrayKeys {
+						imageFiles = append(imageFiles, mf.File[fieldName]...)
 					}
 
 					// If no image fields found at all
-					if !foundArrayImages && (len(imageFiles) == 0) {
+					if len(imageFiles) == 0 {
 						return nil, errors.New("image is required")
 					}
 				}
@@ -579,36 +584,14 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 
 			// Process all image files
 			for i, fileHeader := range imageFiles {
-				file, err := fileHeader.Open()
-				if err != nil {
-					return nil, fmt.Errorf("failed to open image file %d: %w", i, err)
-				}
-
 				// If multiple images, use image[] as the field name
 				fieldName := "image"
 				if len(imageFiles) > 1 {
 					fieldName = "image[]"
 				}
-
-				// Determine MIME type based on file extension
-				mimeType := detectImageMimeType(fileHeader.Filename)
-
-				// Create a form file with the appropriate content type
-				h := make(textproto.MIMEHeader)
-				h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, fieldName, fileHeader.Filename))
-				h.Set("Content-Type", mimeType)
-
-				part, err := writer.CreatePart(h)
-				if err != nil {
-					return nil, fmt.Errorf("create form part failed for image %d: %w", i, err)
+				if err := writeMultipartImageFilePart(writer, fieldName, fileHeader); err != nil {
+					return nil, fmt.Errorf("write image file %d failed: %w", i, err)
 				}
-
-				if _, err := io.Copy(part, file); err != nil {
-					return nil, fmt.Errorf("copy file failed for image %d: %w", i, err)
-				}
-
-				// 复制完立即关闭，避免在循环内使用 defer 占用资源
-				_ = file.Close()
 			}
 
 			for _, name := range []string{"mask", "markup"} {
@@ -616,24 +599,9 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 				if !exists || len(files) == 0 {
 					continue
 				}
-				file, err := files[0].Open()
-				if err != nil {
-					return nil, fmt.Errorf("failed to open %s file", name)
+				if err := writeMultipartImageFilePart(writer, name, files[0]); err != nil {
+					return nil, fmt.Errorf("write %s file failed: %w", name, err)
 				}
-
-				h := make(textproto.MIMEHeader)
-				h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, name, files[0].Filename))
-				h.Set("Content-Type", detectImageMimeType(files[0].Filename))
-
-				part, err := writer.CreatePart(h)
-				if err != nil {
-					return nil, fmt.Errorf("create form file failed for %s", name)
-				}
-
-				if _, err := io.Copy(part, file); err != nil {
-					return nil, fmt.Errorf("copy %s file failed", name)
-				}
-				_ = file.Close()
 			}
 		} else {
 			return nil, errors.New("no multipart form data found")
@@ -654,6 +622,49 @@ func isJSONRequest(c *gin.Context) bool {
 		return false
 	}
 	return strings.HasPrefix(c.Request.Header.Get("Content-Type"), "application/json")
+}
+
+var contentDispositionFilenameReplacer = strings.NewReplacer("\r", "", "\n", "", `"`, "", `\`, "")
+
+func sanitizeMultipartFilename(filename string) string {
+	sanitized := contentDispositionFilenameReplacer.Replace(filename)
+	if sanitized == "" {
+		return "image"
+	}
+	return sanitized
+}
+
+func resolveImagePartMimeType(fileHeader *multipart.FileHeader) string {
+	if fileHeader != nil {
+		if raw := strings.TrimSpace(fileHeader.Header.Get("Content-Type")); raw != "" {
+			if mediaType, _, err := mime.ParseMediaType(raw); err == nil && strings.HasPrefix(mediaType, "image/") && len(mediaType) > len("image/") {
+				return mediaType
+			}
+		}
+		return detectImageMimeType(fileHeader.Filename)
+	}
+	return "image/png"
+}
+
+func writeMultipartImageFilePart(writer *multipart.Writer, fieldName string, fileHeader *multipart.FileHeader) error {
+	file, err := fileHeader.Open()
+	if err != nil {
+		return fmt.Errorf("open file: %w", err)
+	}
+	defer file.Close()
+
+	h := make(textproto.MIMEHeader)
+	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, fieldName, sanitizeMultipartFilename(fileHeader.Filename)))
+	h.Set("Content-Type", resolveImagePartMimeType(fileHeader))
+
+	part, err := writer.CreatePart(h)
+	if err != nil {
+		return fmt.Errorf("create form part: %w", err)
+	}
+	if _, err := io.Copy(part, file); err != nil {
+		return fmt.Errorf("copy file: %w", err)
+	}
+	return nil
 }
 
 // detectImageMimeType determines the MIME type based on the file extension
