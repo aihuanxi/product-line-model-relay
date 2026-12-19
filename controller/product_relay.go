@@ -298,22 +298,62 @@ func (r *ProductRelay) executeProductRelay(
 		}
 		allocation, err = r.ensureAllocation(c.Request.Context(), grant.BillingAccountID)
 		if err != nil {
+			allocErr := classifyAllocationError(err)
+			if !allocErr.Transient && allocErr.StatusCode == http.StatusForbidden {
+				code := allocErr.Code
+				if code == "" {
+					code = "product_allocation_forbidden"
+				}
+				logger.LogWarn(c, "product relay allocation forbidden: "+err.Error())
+				productError(c, http.StatusForbidden, code, i18n.MsgProductAllocationForbidden)
+				return
+			}
 			logger.LogWarn(c, "product relay allocation pending: "+err.Error())
 			c.Header("Retry-After", "2")
 			productError(c, http.StatusServiceUnavailable, "allocation_pending", i18n.MsgProductAllocationPending)
 			return
 		}
 	}
-	allocationKey := sha256.Sum256([]byte(grant.Environment + "\x00" + grant.ProductID + "\x00" + allocation.ID))
 	scope := model.ProductCallScope{ProductID: grant.ProductID, Environment: grant.Environment, PartitionID: r.config.PartitionID}
-	call, chosen, err := model.BeginProductModelCall(c.Request.Context(), model.ProductModelCall{
-		CallID: callIDHex, AttemptID: uuid.NewString(), RequestHash: prep.bodyHash, State: model.ProductCallInFlight,
-		ProductID: grant.ProductID, Environment: grant.Environment, DeliveryScope: scope.Key(), ProductUserID: grant.Subject,
-		WorkspaceID: grant.WorkspaceID, BillingAccountID: grant.BillingAccountID, OrganizationID: grant.OrganizationID, InstanceID: grant.InstanceID,
-		AccessID: grant.AccessID, IssuanceID: grant.ID, AllocationID: allocation.ID, Model: modelName, ChannelID: r.config.ChannelID,
-		CreatedAt:   admittedAt.UnixMilli(),
-		ReviewAfter: deadline.Add(30 * time.Second).Unix(),
-	}, hex.EncodeToString(allocationKey[:]), allocation.AdmissionLimit)
+	beginCall := func(alloc productAllocation) (model.ProductModelCall, bool, int64, error) {
+		allocationKey := sha256.Sum256([]byte(grant.Environment + "\x00" + grant.ProductID + "\x00" + alloc.ID))
+		return model.BeginProductModelCall(c.Request.Context(), model.ProductModelCall{
+			CallID: callIDHex, AttemptID: uuid.NewString(), RequestHash: prep.bodyHash, State: model.ProductCallInFlight,
+			ProductID: grant.ProductID, Environment: grant.Environment, DeliveryScope: scope.Key(), ProductUserID: grant.Subject,
+			WorkspaceID: grant.WorkspaceID, BillingAccountID: grant.BillingAccountID, OrganizationID: grant.OrganizationID, InstanceID: grant.InstanceID,
+			AccessID: grant.AccessID, IssuanceID: grant.ID, AllocationID: alloc.ID, Model: modelName, ChannelID: r.config.ChannelID,
+			CreatedAt:   admittedAt.UnixMilli(),
+			ReviewAfter: deadline.Add(30 * time.Second).Unix(),
+		}, hex.EncodeToString(allocationKey[:]), alloc.AdmissionLimit)
+	}
+	call, chosen, admitted, err := beginCall(allocation)
+	if errors.Is(err, model.ErrProductAllocationExhausted) {
+		renewed, renewErr := r.renewAllocation(c.Request.Context(), grant.BillingAccountID, allocation.AdmissionLimit)
+		if renewErr != nil {
+			allocErr := classifyAllocationError(renewErr)
+			if allocErr.Transient {
+				logger.LogWarn(c, "product relay allocation renewal pending: "+renewErr.Error())
+				c.Header("Retry-After", "2")
+				productError(c, http.StatusServiceUnavailable, "allocation_pending", i18n.MsgProductAllocationPending)
+				return
+			}
+			if allocErr.StatusCode == http.StatusForbidden {
+				code := allocErr.Code
+				if code == "" {
+					code = "product_allocation_forbidden"
+				}
+				logger.LogWarn(c, "product relay allocation renewal forbidden: "+renewErr.Error())
+				productError(c, http.StatusForbidden, code, i18n.MsgProductAllocationForbidden)
+				return
+			}
+			productError(c, http.StatusTooManyRequests, "product_allocation_exhausted", i18n.MsgProductAllocationExhausted)
+			return
+		}
+		if renewed.AdmissionLimit > allocation.AdmissionLimit {
+			allocation = renewed
+			call, chosen, admitted, err = beginCall(allocation)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, model.ErrProductAllocationExhausted) {
 			productError(c, http.StatusTooManyRequests, "product_allocation_exhausted", i18n.MsgProductAllocationExhausted)
@@ -326,6 +366,9 @@ func (r *ProductRelay) executeProductRelay(
 	if !chosen {
 		writeProductReplay(c, call, prep.bodyHash, grant)
 		return
+	}
+	if shouldPreRenewAllocation(admitted, allocation.AdmissionLimit) {
+		r.triggerAsyncRenewal(grant.BillingAccountID, allocation.AdmissionLimit)
 	}
 	c.Header(relaycommon.ProductCallIDHeader, call.CallID)
 	c.Header(relaycommon.ProductAttemptIDHeader, call.AttemptID)

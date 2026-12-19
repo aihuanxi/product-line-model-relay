@@ -29,23 +29,28 @@ import (
 )
 
 const (
-	productAllocationTimeout = 5 * time.Second
-	maxVerificationPages     = 50
+	productAllocationTimeout   = 5 * time.Second
+	productRenewalTimeout      = 10 * time.Second
+	defaultSyncIntervalSeconds = 15
+	minSyncIntervalSeconds     = 1
+	maxSyncIntervalSeconds     = 300
+	maxVerificationPages       = 50
 )
 
 type productRelayConfig struct {
-	Issuer            string   `json:"issuer"`
-	ProductID         string   `json:"product_id"`
-	Environment       string   `json:"environment"`
-	Model             string   `json:"model"`
-	Models            []string `json:"models"`
-	ChannelID         int      `json:"channel_id"`
-	ChannelIDs        []int    `json:"channel_ids"`
-	MaxOutputTokens   uint     `json:"max_output_tokens"`
-	TrustFile         string   `json:"trust_file"`
-	BillingURL        string   `json:"billing_url"`
-	PartitionID       string   `json:"partition_id"`
-	BillingAccountIDs []string `json:"billing_account_ids"`
+	Issuer              string   `json:"issuer"`
+	ProductID           string   `json:"product_id"`
+	Environment         string   `json:"environment"`
+	Model               string   `json:"model"`
+	Models              []string `json:"models"`
+	ChannelID           int      `json:"channel_id"`
+	ChannelIDs          []int    `json:"channel_ids"`
+	MaxOutputTokens     uint     `json:"max_output_tokens"`
+	TrustFile           string   `json:"trust_file"`
+	BillingURL          string   `json:"billing_url"`
+	PartitionID         string   `json:"partition_id"`
+	BillingAccountIDs   []string `json:"billing_account_ids"`
+	SyncIntervalSeconds *int     `json:"sync_interval_seconds"`
 }
 
 type productVerificationKey struct {
@@ -139,11 +144,62 @@ type productGrant struct {
 
 type ProductRelay struct {
 	config            productRelayConfig
+	syncInterval      time.Duration
 	trust             atomic.Pointer[productRelayTrust]
 	trustMu           sync.Mutex
 	allocations       singleflight.Group
+	renewals          singleflight.Group
 	allocationTimeout time.Duration
+	renewalTimeout    time.Duration
+	bgRenewals        sync.WaitGroup
 	reporter          *service.ProductUsageReporter
+}
+
+type productAllocationError struct {
+	Transient  bool
+	StatusCode int
+	Code       string
+	Err        error
+}
+
+func (e *productAllocationError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	if e.Code != "" {
+		return e.Code
+	}
+	return fmt.Sprintf("product allocation error (status %d)", e.StatusCode)
+}
+
+func (e *productAllocationError) Unwrap() error {
+	return e.Err
+}
+
+func classifyAllocationError(err error) *productAllocationError {
+	if err == nil {
+		return nil
+	}
+	var allocErr *productAllocationError
+	if errors.As(err, &allocErr) {
+		return allocErr
+	}
+	var httpErr *service.ProductBillingHTTPError
+	if errors.As(err, &httpErr) {
+		transient := httpErr.StatusCode >= http.StatusInternalServerError ||
+			httpErr.StatusCode == http.StatusTooManyRequests ||
+			httpErr.StatusCode == http.StatusRequestTimeout
+		return &productAllocationError{
+			Transient:  transient,
+			StatusCode: httpErr.StatusCode,
+			Code:       httpErr.Code,
+			Err:        err,
+		}
+	}
+	return &productAllocationError{
+		Transient: true,
+		Err:       err,
+	}
 }
 
 func LoadProductRelay(path, serviceToken string) (*ProductRelay, error) {
@@ -154,11 +210,22 @@ func LoadProductRelay(path, serviceToken string) (*ProductRelay, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &ProductRelay{allocationTimeout: productAllocationTimeout}
+	r := &ProductRelay{
+		allocationTimeout: productAllocationTimeout,
+		renewalTimeout:    productRenewalTimeout,
+	}
 	if err := common.Unmarshal(data, &r.config); err != nil {
 		return nil, errors.New("invalid product relay configuration JSON")
 	}
 	cfg := r.config
+	syncIntervalSeconds := defaultSyncIntervalSeconds
+	if cfg.SyncIntervalSeconds != nil {
+		if *cfg.SyncIntervalSeconds < minSyncIntervalSeconds || *cfg.SyncIntervalSeconds > maxSyncIntervalSeconds {
+			return nil, errors.New("incomplete or invalid product relay configuration")
+		}
+		syncIntervalSeconds = *cfg.SyncIntervalSeconds
+	}
+	r.syncInterval = time.Duration(syncIntervalSeconds) * time.Second
 	allowedModels := make([]string, 0, len(cfg.Models)+1)
 	if cfg.Model != "" {
 		if len(cfg.Model) > 128 {
@@ -242,6 +309,28 @@ func (r *ProductRelay) effectiveAllocationTimeout() time.Duration {
 	return productAllocationTimeout
 }
 
+func (r *ProductRelay) effectiveRenewalTimeout() time.Duration {
+	if r.renewalTimeout > 0 {
+		return r.renewalTimeout
+	}
+	return productRenewalTimeout
+}
+
+func (r *ProductRelay) effectiveSyncInterval() time.Duration {
+	if r.syncInterval > 0 {
+		return r.syncInterval
+	}
+	return defaultSyncIntervalSeconds * time.Second
+}
+
+// WaitBackgroundRenewals waits for any in-flight async pre-renewal goroutines.
+func (r *ProductRelay) WaitBackgroundRenewals() {
+	if r == nil {
+		return
+	}
+	r.bgRenewals.Wait()
+}
+
 func (r *ProductRelay) compileTrust(material productVerificationMaterial) (*productRelayTrust, error) {
 	snapshot := material.Snapshot
 	if snapshot.ContractVersion != service.ProductResourceContract || snapshot.Audience != service.ProductResourceAudience ||
@@ -291,8 +380,9 @@ func (r *ProductRelay) validAllocation(account string, allocation productAllocat
 func (r *ProductRelay) Run(ctx context.Context) {
 	var reporter sync.WaitGroup
 	reporter.Go(func() { r.reporter.Run(ctx) })
+	defer r.bgRenewals.Wait()
 	defer reporter.Wait()
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(r.effectiveSyncInterval())
 	defer ticker.Stop()
 	nextAccount := 0
 	for ctx.Err() == nil {
@@ -305,6 +395,26 @@ func (r *ProductRelay) Run(ctx context.Context) {
 		case <-ticker.C:
 		}
 	}
+}
+
+func (r *ProductRelay) upsertAllocation(billingAccountID string, allocation productAllocation) (productAllocation, error) {
+	r.trustMu.Lock()
+	defer r.trustMu.Unlock()
+	latest := r.trust.Load()
+	if latest == nil {
+		return productAllocation{}, errors.New("product verification unavailable")
+	}
+	if existing, exists := latest.material.Allocations[billingAccountID]; exists && allocation.AdmissionLimit <= existing.AdmissionLimit {
+		return existing, nil
+	}
+	material := latest.material
+	material.Allocations = make(map[string]productAllocation, len(latest.material.Allocations)+1)
+	maps.Copy(material.Allocations, latest.material.Allocations)
+	material.Allocations[billingAccountID] = allocation
+	if err := r.storeTrustLocked(material); err != nil {
+		return productAllocation{}, err
+	}
+	return allocation, nil
 }
 
 func (r *ProductRelay) ensureAllocation(ctx context.Context, billingAccountID string) (productAllocation, error) {
@@ -325,39 +435,100 @@ func (r *ProductRelay) ensureAllocation(ctx context.Context, billingAccountID st
 		var allocation productAllocation
 		request := map[string]string{"billingAccountId": billingAccountID, "partitionId": r.config.PartitionID}
 		if err := r.reporter.ResourceJSON(allocCtx, http.MethodPost, "/internal/v1/allocations", request, &allocation); err != nil {
-			return productAllocation{}, err
+			return productAllocation{}, classifyAllocationError(err)
 		}
 		if !r.validAllocation(billingAccountID, allocation) {
-			return productAllocation{}, errors.New("invalid product allocation")
+			return productAllocation{}, classifyAllocationError(errors.New("invalid product allocation"))
 		}
-		r.trustMu.Lock()
-		defer r.trustMu.Unlock()
-		latest := r.trust.Load()
-		if latest == nil {
-			return productAllocation{}, errors.New("product verification unavailable")
-		}
-		material := latest.material
-		material.Allocations = make(map[string]productAllocation, len(latest.material.Allocations)+1)
-		maps.Copy(material.Allocations, latest.material.Allocations)
-		material.Allocations[billingAccountID] = allocation
-		if err := r.storeTrustLocked(material); err != nil {
-			return productAllocation{}, err
-		}
-		return allocation, nil
+		return r.upsertAllocation(billingAccountID, allocation)
 	})
 	waitTimer := time.NewTimer(timeout)
 	defer waitTimer.Stop()
 	select {
 	case result := <-ch:
 		if result.Err != nil {
-			return productAllocation{}, result.Err
+			return productAllocation{}, classifyAllocationError(result.Err)
 		}
 		return result.Val.(productAllocation), nil
 	case <-ctx.Done():
-		return productAllocation{}, ctx.Err()
+		return productAllocation{}, classifyAllocationError(ctx.Err())
 	case <-waitTimer.C:
-		return productAllocation{}, errors.New("product allocation timed out")
+		return productAllocation{}, classifyAllocationError(errors.New("product allocation timed out"))
 	}
+}
+
+func (r *ProductRelay) renewAllocation(ctx context.Context, billingAccountID string, renewFloor int64) (productAllocation, error) {
+	if current := r.trust.Load(); current != nil {
+		if existing, exists := current.material.Allocations[billingAccountID]; exists && existing.AdmissionLimit > renewFloor {
+			return existing, nil
+		}
+	}
+	timeout := r.effectiveRenewalTimeout()
+	sfKey := fmt.Sprintf("%s:%d", billingAccountID, renewFloor)
+	ch := r.renewals.DoChan(sfKey, func() (any, error) {
+		if current := r.trust.Load(); current != nil {
+			if existing, exists := current.material.Allocations[billingAccountID]; exists && existing.AdmissionLimit > renewFloor {
+				return existing, nil
+			}
+		}
+		allocCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		var allocation productAllocation
+		request := map[string]any{
+			"billingAccountId": billingAccountID,
+			"audience":         service.ProductResourceAudience,
+			"partitionId":      r.config.PartitionID,
+			"renewFromLimit":   renewFloor,
+		}
+		if err := r.reporter.ResourceJSON(allocCtx, http.MethodPost, "/internal/v1/allocations", request, &allocation); err != nil {
+			return productAllocation{}, classifyAllocationError(err)
+		}
+		if !r.validAllocation(billingAccountID, allocation) {
+			return productAllocation{}, classifyAllocationError(errors.New("invalid product allocation"))
+		}
+		return r.upsertAllocation(billingAccountID, allocation)
+	})
+	waitTimer := time.NewTimer(timeout)
+	defer waitTimer.Stop()
+	select {
+	case result := <-ch:
+		if result.Err != nil {
+			return productAllocation{}, classifyAllocationError(result.Err)
+		}
+		return result.Val.(productAllocation), nil
+	case <-ctx.Done():
+		return productAllocation{}, classifyAllocationError(ctx.Err())
+	case <-waitTimer.C:
+		return productAllocation{}, classifyAllocationError(errors.New("product allocation renewal timed out"))
+	}
+}
+
+func shouldPreRenewAllocation(admitted, limit int64) bool {
+	if limit <= 0 || admitted <= 0 {
+		return false
+	}
+	if admitted >= limit {
+		return true
+	}
+	if limit > math.MaxInt64/5 {
+		return admitted >= (limit/5)*4
+	}
+	return admitted*5 >= limit*4
+}
+
+func (r *ProductRelay) triggerAsyncRenewal(billingAccountID string, renewFloor int64) {
+	if current := r.trust.Load(); current != nil {
+		if existing, exists := current.material.Allocations[billingAccountID]; exists && existing.AdmissionLimit > renewFloor {
+			return
+		}
+	}
+	r.bgRenewals.Go(func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), r.effectiveRenewalTimeout())
+		defer cancel()
+		if _, err := r.renewAllocation(bgCtx, billingAccountID, renewFloor); err != nil {
+			common.SysError("async renew product allocation: " + err.Error())
+		}
+	})
 }
 
 func (r *ProductRelay) syncTrust(ctx context.Context, nextAccount *int) error {

@@ -71,6 +71,7 @@ const (
 	MsgProductOutputLimit                = "product_relay.output_limit"
 	MsgProductAllocationExhausted        = "product_relay.allocation_exhausted"
 	MsgProductAllocationPending          = "product_relay.allocation_pending"
+	MsgProductAllocationForbidden        = "product_relay.allocation_forbidden"
 	MsgProductIdempotencyKeyRequired     = "product_relay.idempotency_key_required"
 	MsgProductRecordCall                 = "product_relay.record_call"
 	MsgProductIdempotencyConflict        = "product_relay.idempotency_conflict"
