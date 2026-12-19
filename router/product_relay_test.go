@@ -2596,6 +2596,8 @@ func TestProductModelAllocationRenewalTransient503AndPermanentRejections(t *test
 
 	var mode atomic.Value
 	mode.Store("503")
+	slowEntered := make(chan struct{})
+	markSlowEntered := sync.OnceFunc(func() { close(slowEntered) })
 	slowRelease := make(chan struct{})
 	unblockSlow := sync.OnceFunc(func() { close(slowRelease) })
 	t.Cleanup(unblockSlow)
@@ -2615,6 +2617,7 @@ func TestProductModelAllocationRenewalTransient503AndPermanentRejections(t *test
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = io.WriteString(w, `{"error":"upstream_unavailable"}`)
 		case "timeout":
+			markSlowEntered()
 			select {
 			case <-slowRelease:
 			case <-r.Context().Done():
@@ -2658,18 +2661,6 @@ func TestProductModelAllocationRenewalTransient503AndPermanentRejections(t *test
 	assert.Contains(t, rec503.Body.String(), `"allocation_pending"`)
 	assert.Equal(t, "2", rec503.Header().Get("Retry-After"))
 
-	// Transient timeout from 02 -> 503 allocation_pending + Retry-After: 2.
-	mode.Store("timeout")
-	timeoutCtx, cancelTimeout := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancelTimeout()
-	timeoutReq := fixture.request(t, "err-case-2", relayTestBody, fixture.claims()).WithContext(timeoutCtx)
-	recTimeout := httptest.NewRecorder()
-	engine.ServeHTTP(recTimeout, timeoutReq)
-	assert.Equal(t, http.StatusServiceUnavailable, recTimeout.Code, recTimeout.Body.String())
-	assert.Contains(t, recTimeout.Body.String(), `"allocation_pending"`)
-	assert.Equal(t, "2", recTimeout.Header().Get("Retry-After"))
-	unblockSlow()
-
 	// Permanent 403 account_deleted from 02 -> 403 account_deleted (NOT 503).
 	mode.Store("deleted")
 	recDeleted := fixture.post(t, engine, "err-case-2", relayTestBody)
@@ -2684,9 +2675,28 @@ func TestProductModelAllocationRenewalTransient503AndPermanentRejections(t *test
 	assert.Contains(t, recOverflow.Body.String(), `"product_allocation_exhausted"`)
 	assert.Empty(t, recOverflow.Header().Get("Retry-After"))
 
+	// Transient timeout from 02 -> 503 allocation_pending + Retry-After: 2.
+	mode.Store("timeout")
+	timeoutCtx, cancelTimeout := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancelTimeout()
+	timeoutReq := fixture.request(t, "err-case-2", relayTestBody, fixture.claims()).WithContext(timeoutCtx)
+	recTimeout := httptest.NewRecorder()
+	engine.ServeHTTP(recTimeout, timeoutReq)
+	assert.Equal(t, http.StatusServiceUnavailable, recTimeout.Code, recTimeout.Body.String())
+	assert.Contains(t, recTimeout.Body.String(), `"allocation_pending"`)
+	assert.Equal(t, "2", recTimeout.Header().Get("Retry-After"))
+	select {
+	case <-slowEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed-out renewal did not reach billing server")
+	}
+	unblockSlow()
+
 	// Once 02 recovers, retrying with the SAME Idempotency-Key succeeds (proving rollback on exhaustion).
 	mode.Store("ok")
-	recRecovered := fixture.post(t, engine, "err-case-2", relayTestBody)
-	require.Equal(t, http.StatusOK, recRecovered.Code, recRecovered.Body.String())
+	require.Eventually(t, func() bool {
+		recRecovered := fixture.post(t, engine, "err-case-2", relayTestBody)
+		return recRecovered.Code == http.StatusOK
+	}, 2*time.Second, 10*time.Millisecond)
 	product.WaitBackgroundRenewals()
 }

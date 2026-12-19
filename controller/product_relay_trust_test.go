@@ -318,3 +318,133 @@ func TestClassifyAllocationError(t *testing.T) {
 	assert.True(t, classifyAllocationError(context.DeadlineExceeded).Transient)
 	assert.True(t, classifyAllocationError(errors.New("resource billing unavailable")).Transient)
 }
+
+func TestTriggerAsyncRenewalDedupAndShutdownSafe(t *testing.T) {
+	prevDB := model.DB
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	model.DB = db
+	t.Cleanup(func() {
+		model.DB = prevDB
+		if sqlDB, sqlErr := db.DB(); sqlErr == nil {
+			_ = sqlDB.Close()
+		}
+	})
+
+	var allocCalls atomic.Int32
+	gateEntered := make(chan struct{})
+	releaseGate := make(chan struct{})
+	markEntered := sync.OnceFunc(func() { close(gateEntered) })
+	unblockGate := sync.OnceFunc(func() { close(releaseGate) })
+	t.Cleanup(unblockGate)
+
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/internal/v1/allocations":
+			allocCalls.Add(1)
+			markEntered()
+			select {
+			case <-releaseGate:
+			case <-r.Context().Done():
+				return
+			}
+			w.Header().Set("X-Huanxi-Contract-Version", service.ProductResourceContract)
+			payload, _ := common.Marshal(productAllocation{
+				ID:               "alloc-1",
+				BillingAccountID: "acct-1",
+				Audience:         service.ProductResourceAudience,
+				PartitionID:      "relay-test",
+				AdmissionLimit:   10,
+			})
+			_, _ = w.Write(payload)
+		case strings.HasPrefix(r.URL.Path, "/internal/v1/resource-verification/changes"):
+			w.Header().Set("X-Huanxi-Contract-Version", service.ProductResourceContract)
+			payload, _ := common.Marshal(productVerificationChanges{
+				ContractVersion: service.ProductResourceContract,
+				ProductID:       "sample-product",
+				Environment:     "test",
+				Audience:        service.ProductResourceAudience,
+				FromVersion:     1,
+				ToVersion:       1,
+				LatestVersion:   1,
+			})
+			_, _ = w.Write(payload)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(peer.Close)
+
+	cfgPath, _ := writeTestProductRelayFiles(t, peer.URL, nil, map[string]productAllocation{
+		"acct-1": {
+			ID:               "alloc-1",
+			BillingAccountID: "acct-1",
+			Audience:         service.ProductResourceAudience,
+			PartitionID:      "relay-test",
+			AdmissionLimit:   5,
+		},
+	})
+	relay, err := LoadProductRelay(cfgPath, "fixture-token")
+	require.NoError(t, err)
+
+	// (a) Concurrent triggerAsyncRenewal calls on the same sfKey spawn only 1 background goroutine.
+	var spamWG sync.WaitGroup
+	for range 16 {
+		spamWG.Add(1)
+		go func() {
+			defer spamWG.Done()
+			relay.triggerAsyncRenewal("acct-1", 5)
+		}()
+	}
+	select {
+	case <-gateEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("async renewal did not reach billing server")
+	}
+	spamWG.Wait()
+
+	relay.bgMu.Lock()
+	inFlightCount := len(relay.bgInFlight)
+	relay.bgMu.Unlock()
+	assert.Equal(t, 1, inFlightCount, "same sfKey must have at most 1 in-flight async renewal goroutine")
+	assert.Equal(t, int32(1), allocCalls.Load())
+
+	unblockGate()
+	relay.WaitBackgroundRenewals()
+
+	relay.bgMu.Lock()
+	assert.Empty(t, relay.bgInFlight)
+	relay.bgMu.Unlock()
+	assert.Equal(t, int64(10), relay.trust.Load().material.Allocations["acct-1"].AdmissionLimit)
+
+	// (b) triggerAsyncRenewal racing with and after Run(ctx) cancellation must not panic under -race.
+	relay.syncInterval = 20 * time.Millisecond
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		relay.Run(runCtx)
+	}()
+
+	var raceWG sync.WaitGroup
+	for i := range 8 {
+		raceWG.Add(1)
+		go func(idx int) {
+			defer raceWG.Done()
+			relay.triggerAsyncRenewal("acct-1", int64(10+idx))
+		}(i)
+	}
+	cancelRun()
+	raceWG.Wait()
+	select {
+	case <-runDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("relay.Run did not exit on cancel")
+	}
+
+	// Post-shutdown triggerAsyncRenewal must be a safe no-op.
+	beforeCalls := allocCalls.Load()
+	relay.triggerAsyncRenewal("acct-1", 99)
+	assert.Equal(t, beforeCalls, allocCalls.Load())
+}

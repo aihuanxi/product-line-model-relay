@@ -151,6 +151,9 @@ type ProductRelay struct {
 	renewals          singleflight.Group
 	allocationTimeout time.Duration
 	renewalTimeout    time.Duration
+	bgMu              sync.Mutex
+	bgStopped         bool
+	bgInFlight        map[string]struct{}
 	bgRenewals        sync.WaitGroup
 	reporter          *service.ProductUsageReporter
 }
@@ -378,9 +381,17 @@ func (r *ProductRelay) validAllocation(account string, allocation productAllocat
 }
 
 func (r *ProductRelay) Run(ctx context.Context) {
+	r.bgMu.Lock()
+	r.bgStopped = false
+	r.bgMu.Unlock()
 	var reporter sync.WaitGroup
 	reporter.Go(func() { r.reporter.Run(ctx) })
-	defer r.bgRenewals.Wait()
+	defer func() {
+		r.bgMu.Lock()
+		r.bgStopped = true
+		r.bgMu.Unlock()
+		r.bgRenewals.Wait()
+	}()
 	defer reporter.Wait()
 	ticker := time.NewTicker(r.effectiveSyncInterval())
 	defer ticker.Stop()
@@ -522,13 +533,35 @@ func (r *ProductRelay) triggerAsyncRenewal(billingAccountID string, renewFloor i
 			return
 		}
 	}
-	r.bgRenewals.Go(func() {
+	sfKey := fmt.Sprintf("%s:%d", billingAccountID, renewFloor)
+	r.bgMu.Lock()
+	if r.bgStopped {
+		r.bgMu.Unlock()
+		return
+	}
+	if r.bgInFlight == nil {
+		r.bgInFlight = make(map[string]struct{})
+	}
+	if _, active := r.bgInFlight[sfKey]; active {
+		r.bgMu.Unlock()
+		return
+	}
+	r.bgInFlight[sfKey] = struct{}{}
+	r.bgRenewals.Add(1)
+	r.bgMu.Unlock()
+	go func() {
+		defer func() {
+			r.bgMu.Lock()
+			delete(r.bgInFlight, sfKey)
+			r.bgMu.Unlock()
+			r.bgRenewals.Done()
+		}()
 		bgCtx, cancel := context.WithTimeout(context.Background(), r.effectiveRenewalTimeout())
 		defer cancel()
 		if _, err := r.renewAllocation(bgCtx, billingAccountID, renewFloor); err != nil {
 			common.SysError("async renew product allocation: " + err.Error())
 		}
-	})
+	}()
 }
 
 func (r *ProductRelay) syncTrust(ctx context.Context, nextAccount *int) error {
