@@ -84,9 +84,11 @@ func FindProductModelCall(ctx context.Context, callID string) (ProductModelCall,
 }
 
 // BeginProductModelCall reserves the call and one admission in the same
-// transaction. The stored attempt identifies the winning replica.
-func BeginProductModelCall(ctx context.Context, candidate ProductModelCall, allocationKey string, maxCalls int64) (ProductModelCall, bool, error) {
+// transaction. The stored attempt identifies the winning replica, and admitted
+// reports the updated allocation admission count when chosen is true.
+func BeginProductModelCall(ctx context.Context, candidate ProductModelCall, allocationKey string, maxCalls int64) (ProductModelCall, bool, int64, error) {
 	var stored ProductModelCall
+	var admitted int64
 	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		conflict := clause.OnConflict{DoNothing: true}
 		if err := tx.Clauses(conflict).Create(&candidate).Error; err != nil {
@@ -110,9 +112,17 @@ func BeginProductModelCall(ctx context.Context, candidate ProductModelCall, allo
 		if admission.RowsAffected == 0 {
 			return ErrProductAllocationExhausted
 		}
+		var alloc ProductModelAllocation
+		if err := tx.Select("admitted").Take(&alloc, "id = ?", allocationKey).Error; err != nil {
+			return err
+		}
+		admitted = alloc.Admitted
 		return nil
 	})
-	return stored, err == nil && stored.AttemptID == candidate.AttemptID, err
+	if err != nil {
+		return stored, false, 0, err
+	}
+	return stored, stored.AttemptID == candidate.AttemptID, admitted, nil
 }
 
 func (call ProductModelCall) RecordProviderEvidence(ctx context.Context) error {

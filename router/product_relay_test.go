@@ -164,6 +164,11 @@ func TestProductModelUsageOutbox(t *testing.T) {
 	received := 0
 	batches := 0
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/v1/allocations" {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":"allocation_limit_overflow"}`)
+			return
+		}
 		assert.Equal(t, "/internal/v1/usage:ingest", r.URL.Path)
 		assert.Equal(t, "Bearer fixture-metering-key", r.Header.Get("Authorization"))
 		var payload struct {
@@ -284,7 +289,7 @@ func TestProductModelUsageOutbox(t *testing.T) {
 
 	now := time.Now().Unix()
 	scope := model.ProductCallScope{ProductID: "sample-product", Environment: "test", PartitionID: "relay-test"}
-	_, won, err := model.BeginProductModelCall(t.Context(), model.ProductModelCall{
+	_, won, _, err := model.BeginProductModelCall(t.Context(), model.ProductModelCall{
 		CallID: "abandoned", AttemptID: "abandoned-attempt", ProductID: scope.ProductID, Environment: scope.Environment, DeliveryScope: scope.Key(),
 		ProductUserID: "sample-user", BillingAccountID: "sample-payer", ReviewAfter: now - 1, State: model.ProductCallInFlight,
 	}, "recovery-fixture-allocation", 1)
@@ -381,6 +386,11 @@ func TestProductModelUsageReview(t *testing.T) {
 	var seenMu sync.Mutex
 	var events []map[string]any
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/v1/allocations" {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":"allocation_limit_overflow"}`)
+			return
+		}
 		var batch struct{ Events []map[string]any }
 		if !assert.NoError(t, common.DecodeJsonBody(r.Body, &batch)) || !assert.Len(t, batch.Events, 1) {
 			w.WriteHeader(http.StatusBadRequest)
@@ -1276,6 +1286,11 @@ func TestProductModelStreamClientDisconnectPersistsTrailingUsage(t *testing.T) {
 
 	var ingested []map[string]any
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/v1/allocations" {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":"allocation_limit_overflow"}`)
+			return
+		}
 		var batch struct{ Events []map[string]any }
 		if !assert.NoError(t, common.DecodeJsonBody(r.Body, &batch)) {
 			w.WriteHeader(http.StatusBadRequest)
@@ -1415,6 +1430,11 @@ func TestProductModelResponsesEndToEndAndValidation(t *testing.T) {
 	var seenMu sync.Mutex
 	seen := make(map[string]map[string]any)
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/v1/allocations" {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":"allocation_limit_overflow"}`)
+			return
+		}
 		assert.Equal(t, "/internal/v1/usage:ingest", r.URL.Path)
 		var batch struct{ Events []map[string]any }
 		if !assert.NoError(t, common.DecodeJsonBody(r.Body, &batch)) {
@@ -1572,6 +1592,11 @@ func TestProductModelResponsesStreamClientDisconnectPersistsTrailingUsage(t *tes
 
 	var ingested []map[string]any
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/v1/allocations" {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":"allocation_limit_overflow"}`)
+			return
+		}
 		var batch struct{ Events []map[string]any }
 		if !assert.NoError(t, common.DecodeJsonBody(r.Body, &batch)) {
 			w.WriteHeader(http.StatusBadRequest)
@@ -1717,6 +1742,11 @@ func TestProductModelMultiChannelFailoverAndEvidenceIsolation(t *testing.T) {
 	var ingestedMu sync.Mutex
 	ingestedByEvent := make(map[string]map[string]any)
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/v1/allocations" {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":"allocation_limit_overflow"}`)
+			return
+		}
 		var batch struct{ Events []map[string]any }
 		if !assert.NoError(t, common.DecodeJsonBody(r.Body, &batch)) {
 			w.WriteHeader(http.StatusBadRequest)
@@ -2003,6 +2033,11 @@ func TestProductModelImagesGenerationsEndToEndAndValidation(t *testing.T) {
 	var seenMu sync.Mutex
 	seen := make(map[string]map[string]any)
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/v1/allocations" {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":"allocation_limit_overflow"}`)
+			return
+		}
 		assert.Equal(t, "/internal/v1/usage:ingest", r.URL.Path)
 		var batch struct{ Events []map[string]any }
 		if !assert.NoError(t, common.DecodeJsonBody(r.Body, &batch)) {
@@ -2167,6 +2202,11 @@ func TestProductModelImagesEditsMultipartAndValidation(t *testing.T) {
 	var seenMu sync.Mutex
 	seen := make(map[string]map[string]any)
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/internal/v1/allocations" {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":"allocation_limit_overflow"}`)
+			return
+		}
 		var batch struct{ Events []map[string]any }
 		if !assert.NoError(t, common.DecodeJsonBody(r.Body, &batch)) {
 			w.WriteHeader(http.StatusBadRequest)
@@ -2411,4 +2451,252 @@ func TestProductModelImagesEditsMultipartFailover(t *testing.T) {
 	assert.Equal(t, "gen_edit_backup", stored.ProviderReply)
 	require.NotNil(t, stored.TotalTokens)
 	assert.EqualValues(t, 229, *stored.TotalTokens)
+}
+
+func TestProductModelAllocationPreRenewalAndSyncFallbackZero429(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
+
+	const step int64 = 5
+	var limitMu sync.Mutex
+	currentLimit := step
+	var renewCalls atomic.Int32
+	gateSync := false
+	syncGateEntered := make(chan struct{})
+	syncGateRelease := make(chan struct{})
+	unblockSyncGate := sync.OnceFunc(func() { close(syncGateRelease) })
+	t.Cleanup(unblockSyncGate)
+
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/v1/allocations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req struct {
+			BillingAccountID string `json:"billingAccountId"`
+			Audience         string `json:"audience"`
+			PartitionID      string `json:"partitionId"`
+			RenewFromLimit   *int64 `json:"renewFromLimit"`
+		}
+		if !assert.NoError(t, common.DecodeJsonBody(r.Body, &req)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		assert.Equal(t, service.ProductResourceAudience, req.Audience)
+		assert.Equal(t, "relay-test", req.PartitionID)
+		require.NotNil(t, req.RenewFromLimit)
+
+		limitMu.Lock()
+		shouldGate := gateSync && *req.RenewFromLimit == 10
+		limitMu.Unlock()
+		if shouldGate {
+			select {
+			case <-syncGateEntered:
+			default:
+				close(syncGateEntered)
+			}
+			select {
+			case <-syncGateRelease:
+			case <-r.Context().Done():
+				return
+			}
+		}
+
+		renewCalls.Add(1)
+		limitMu.Lock()
+		if currentLimit <= *req.RenewFromLimit {
+			currentLimit += step
+		}
+		nextLimit := currentLimit
+		limitMu.Unlock()
+
+		w.Header().Set("X-Huanxi-Contract-Version", service.ProductResourceContract)
+		payload, _ := common.Marshal(map[string]any{
+			"allocationId":     "sample-allocation",
+			"billingAccountId": req.BillingAccountID,
+			"audience":         service.ProductResourceAudience,
+			"partitionId":      req.PartitionID,
+			"admissionLimit":   nextLimit,
+		})
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(peer.Close)
+
+	fixture := newProductRouteFixture(t, channel.Id, peer.URL, step)
+	product, err := controller.LoadProductRelay(fixture.configPath, "fixture-metering-key")
+	require.NoError(t, err)
+	t.Cleanup(product.WaitBackgroundRenewals)
+	engine := gin.New()
+	SetRelayRouter(engine)
+	SetProductRelayRouter(engine, product)
+
+	// Calls 1..3: below 80% of 5 -> zero renewals.
+	for i := 1; i <= 3; i++ {
+		rec := fixture.post(t, engine, fmt.Sprintf("pre-renew-%d", i), relayTestBody)
+		require.Equal(t, http.StatusOK, rec.Code, "call %d: %s", i, rec.Body.String())
+	}
+	assert.Zero(t, renewCalls.Load())
+
+	// Call 4: admitted=4 (80% of 5) triggers async pre-renewal 5 -> 10.
+	rec4 := fixture.post(t, engine, "pre-renew-4", relayTestBody)
+	require.Equal(t, http.StatusOK, rec4.Code, rec4.Body.String())
+	product.WaitBackgroundRenewals()
+	assert.Equal(t, int32(1), renewCalls.Load())
+
+	// Gate renewal from 10 -> 15 so calls 8..10 finish before renewal completes,
+	// forcing call 11 to hit ErrProductAllocationExhausted and exercise synchronous renewal + 1 retry.
+	limitMu.Lock()
+	gateSync = true
+	limitMu.Unlock()
+
+	for i := 5; i <= 10; i++ {
+		rec := fixture.post(t, engine, fmt.Sprintf("pre-renew-%d", i), relayTestBody)
+		require.Equal(t, http.StatusOK, rec.Code, "call %d: %s", i, rec.Body.String())
+	}
+	select {
+	case <-syncGateEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected async pre-renewal from 10 to enter gate")
+	}
+
+	// Call 11 hits limit=10 exhausted while renewal 10->15 is in flight; joins singleflight and retries once.
+	rec11Done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec11Done <- fixture.post(t, engine, "pre-renew-11", relayTestBody)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	unblockSyncGate()
+	rec11 := <-rec11Done
+	require.Equal(t, http.StatusOK, rec11.Code, "call 11 sync fallback failed: %s", rec11.Body.String())
+
+	// Calls 12..15 continue seamlessly with zero 429s across all 15 calls.
+	for i := 12; i <= 15; i++ {
+		rec := fixture.post(t, engine, fmt.Sprintf("pre-renew-%d", i), relayTestBody)
+		require.Equal(t, http.StatusOK, rec.Code, "call %d: %s", i, rec.Body.String())
+	}
+	product.WaitBackgroundRenewals()
+
+	// Verify TrustFile persisted renewed admissionLimit (>= 15) across restart.
+	rawTrust, err := os.ReadFile(fixture.trustPath)
+	require.NoError(t, err)
+	var persisted struct {
+		Allocations map[string]struct {
+			AdmissionLimit int64 `json:"admissionLimit"`
+		} `json:"allocations"`
+	}
+	require.NoError(t, common.Unmarshal(rawTrust, &persisted))
+	assert.GreaterOrEqual(t, persisted.Allocations["sample-payer"].AdmissionLimit, int64(15))
+}
+
+func TestProductModelAllocationRenewalTransient503AndPermanentRejections(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
+
+	var mode atomic.Value
+	mode.Store("503")
+	slowEntered := make(chan struct{})
+	markSlowEntered := sync.OnceFunc(func() { close(slowEntered) })
+	slowRelease := make(chan struct{})
+	unblockSlow := sync.OnceFunc(func() { close(slowRelease) })
+	t.Cleanup(unblockSlow)
+
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/v1/allocations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req struct {
+			BillingAccountID string `json:"billingAccountId"`
+			PartitionID      string `json:"partitionId"`
+		}
+		_ = common.DecodeJsonBody(r.Body, &req)
+		switch mode.Load().(string) {
+		case "503":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":"upstream_unavailable"}`)
+		case "timeout":
+			markSlowEntered()
+			select {
+			case <-slowRelease:
+			case <-r.Context().Done():
+			}
+		case "deleted":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":"account_deleted"}`)
+		case "overflow":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":"allocation_limit_overflow"}`)
+		case "ok":
+			w.Header().Set("X-Huanxi-Contract-Version", service.ProductResourceContract)
+			payload, _ := common.Marshal(map[string]any{
+				"allocationId":     "sample-allocation",
+				"billingAccountId": req.BillingAccountID,
+				"audience":         service.ProductResourceAudience,
+				"partitionId":      req.PartitionID,
+				"admissionLimit":   2,
+			})
+			_, _ = w.Write(payload)
+		}
+	}))
+	t.Cleanup(peer.Close)
+
+	fixture := newProductRouteFixture(t, channel.Id, peer.URL, 1)
+	product, err := controller.LoadProductRelay(fixture.configPath, "fixture-metering-key")
+	require.NoError(t, err)
+	t.Cleanup(product.WaitBackgroundRenewals)
+	engine := gin.New()
+	SetRelayRouter(engine)
+	SetProductRelayRouter(engine, product)
+
+	// Call 1 consumes the initial admissionLimit=1.
+	rec1 := fixture.post(t, engine, "err-case-1", relayTestBody)
+	require.Equal(t, http.StatusOK, rec1.Code, rec1.Body.String())
+	product.WaitBackgroundRenewals()
+
+	// Transient 503 from 02 -> 503 allocation_pending + Retry-After: 2.
+	rec503 := fixture.post(t, engine, "err-case-2", relayTestBody)
+	assert.Equal(t, http.StatusServiceUnavailable, rec503.Code, rec503.Body.String())
+	assert.Contains(t, rec503.Body.String(), `"allocation_pending"`)
+	assert.Equal(t, "2", rec503.Header().Get("Retry-After"))
+
+	// Permanent 403 account_deleted from 02 -> 403 account_deleted (NOT 503).
+	mode.Store("deleted")
+	recDeleted := fixture.post(t, engine, "err-case-2", relayTestBody)
+	assert.Equal(t, http.StatusForbidden, recDeleted.Code, recDeleted.Body.String())
+	assert.Contains(t, recDeleted.Body.String(), `"account_deleted"`)
+	assert.Empty(t, recDeleted.Header().Get("Retry-After"))
+
+	// Permanent 409 allocation_limit_overflow from 02 -> 429 product_allocation_exhausted (NOT 503).
+	mode.Store("overflow")
+	recOverflow := fixture.post(t, engine, "err-case-2", relayTestBody)
+	assert.Equal(t, http.StatusTooManyRequests, recOverflow.Code, recOverflow.Body.String())
+	assert.Contains(t, recOverflow.Body.String(), `"product_allocation_exhausted"`)
+	assert.Empty(t, recOverflow.Header().Get("Retry-After"))
+
+	// Transient timeout from 02 -> 503 allocation_pending + Retry-After: 2.
+	mode.Store("timeout")
+	timeoutCtx, cancelTimeout := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancelTimeout()
+	timeoutReq := fixture.request(t, "err-case-2", relayTestBody, fixture.claims()).WithContext(timeoutCtx)
+	recTimeout := httptest.NewRecorder()
+	engine.ServeHTTP(recTimeout, timeoutReq)
+	assert.Equal(t, http.StatusServiceUnavailable, recTimeout.Code, recTimeout.Body.String())
+	assert.Contains(t, recTimeout.Body.String(), `"allocation_pending"`)
+	assert.Equal(t, "2", recTimeout.Header().Get("Retry-After"))
+	select {
+	case <-slowEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed-out renewal did not reach billing server")
+	}
+	unblockSlow()
+
+	// Once 02 recovers, retrying with the SAME Idempotency-Key succeeds (proving rollback on exhaustion).
+	mode.Store("ok")
+	require.Eventually(t, func() bool {
+		recRecovered := fixture.post(t, engine, "err-case-2", relayTestBody)
+		return recRecovered.Code == http.StatusOK
+	}, 2*time.Second, 10*time.Millisecond)
+	product.WaitBackgroundRenewals()
 }
