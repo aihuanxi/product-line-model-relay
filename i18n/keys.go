@@ -80,9 +80,12 @@ const (
 	MsgProductIncompleteStream           = "product_relay.incomplete_stream"
 	MsgProductVerificationUnavailable    = "product_relay.verification_unavailable"
 	MsgProductCallNotFound               = "product_relay.call_not_found"
-	MsgProductInvalidConfirmation        = "product_relay.invalid_confirmation"
-	MsgProductConfirmationConflict       = "product_relay.confirmation_conflict"
-	MsgProductMeteringUnavailable        = "product_relay.metering_unavailable"
+	MsgProductInvalidConfirmation           = "product_relay.invalid_confirmation"
+	MsgProductConfirmationConflict          = "product_relay.confirmation_conflict"
+	MsgProductMeteringUnavailable           = "product_relay.metering_unavailable"
+	MsgProductByokDisabled                  = "product_relay.byok_disabled"
+	MsgProductByokEncryptionUnavailable     = "product_relay.byok_encryption_unavailable"
+	MsgProductByokAnthropicImageUnsupported = "product_relay.byok_anthropic_image_unsupported"
 )
 
 // Emails and the name of the token created at registration, in the

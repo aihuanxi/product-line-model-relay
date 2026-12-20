@@ -1,11 +1,13 @@
 package claude
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -118,6 +120,9 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 		if claudeResponse.Type == "message_start" && claudeResponse.Message != nil {
 			info.ObserveResponseModel(claudeResponse.Message.Model)
 			info.UpstreamModelName = claudeResponse.Message.Model
+			if info.ProductAttempt != nil {
+				_ = captureProductClaudeUsage(info.ProductAttempt, claudeResponse.Message.Id, nil, false)
+			}
 		}
 		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
 		countClaudeStreamBillableTools(info, &claudeResponse)
@@ -158,11 +163,21 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 			}
 		}
 	})
+	info.StreamStatus.RequireTerminal()
 	if streamErr != nil {
 		return nil, streamErr
 	}
 	if streamFailed {
 		return claudeInfo.Usage, nil
+	}
+	if info.ProductAttempt != nil {
+		outcome := info.StreamStatus.OutcomeSnapshot()
+		if !claudeInfo.Done || outcome.Response != relaycommon.ResponseOutcomeCompleted {
+			return nil, types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgProductIncompleteStream)), types.ErrorCodeBadResponse, http.StatusBadGateway)
+		}
+		if saveErr := captureProductClaudeUsage(info.ProductAttempt, claudeInfo.ResponseId, claudeInfo.Usage, true); saveErr != nil {
+			return nil, types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgProductPersistUsage)), types.ErrorCodeBadResponse, http.StatusServiceUnavailable)
+		}
 	}
 
 	HandleStreamFinalResponse(c, info, claudeInfo)

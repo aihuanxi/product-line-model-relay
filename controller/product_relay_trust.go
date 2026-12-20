@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -143,19 +144,22 @@ type productGrant struct {
 }
 
 type ProductRelay struct {
-	config            productRelayConfig
-	syncInterval      time.Duration
-	trust             atomic.Pointer[productRelayTrust]
-	trustMu           sync.Mutex
-	allocations       singleflight.Group
-	renewals          singleflight.Group
-	allocationTimeout time.Duration
-	renewalTimeout    time.Duration
-	bgMu              sync.Mutex
-	bgStopped         bool
-	bgInFlight        map[string]struct{}
-	bgRenewals        sync.WaitGroup
-	reporter          *service.ProductUsageReporter
+	config                productRelayConfig
+	syncInterval          time.Duration
+	trust                 atomic.Pointer[productRelayTrust]
+	trustMu               sync.Mutex
+	allocations           singleflight.Group
+	renewals              singleflight.Group
+	allocationTimeout     time.Duration
+	renewalTimeout        time.Duration
+	bgMu                  sync.Mutex
+	bgStopped             bool
+	bgInFlight            map[string]struct{}
+	bgRenewals            sync.WaitGroup
+	reporter              *service.ProductUsageReporter
+	allowTestLoopbackByok bool
+	byokHostLookup        func(string) ([]net.IP, error)
+	byokDialResolver      func(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
 type productAllocationError struct {

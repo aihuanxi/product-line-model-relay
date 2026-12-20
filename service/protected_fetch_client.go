@@ -28,10 +28,80 @@ type ssrfProtectedRoundTripper struct {
 	resolver      ssrfResolver
 	dialContext   func(ctx context.Context, network, address string) (net.Conn, error)
 	getProtection func() (*common.SSRFProtection, bool, error)
+	validateURL   func(urlStr string) error
 	proxy         func(*http.Request) (*url.URL, error)
 
 	mutex      sync.Mutex
 	transports map[string]*http.Transport
+}
+
+type funcSSRFResolver func(ctx context.Context, host string) ([]net.IPAddr, error)
+
+func (f funcSSRFResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return f(ctx, host)
+}
+
+var byokSSRFProtection = &common.SSRFProtection{
+	AllowPrivateIp:         false,
+	DomainFilterMode:       false,
+	DomainList:             []string{"localhost", "*.localhost", "*.local", "*.internal"},
+	IpFilterMode:           false,
+	ApplyIPFilterForDomain: true,
+}
+
+func byokFetchProtection() (*common.SSRFProtection, bool, error) {
+	return byokSSRFProtection, true, nil
+}
+
+func validateByokDispatchURL(rawURL string) error {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid URL format: %w", err)
+	}
+	if parsed.Scheme != "https" {
+		return fmt.Errorf("unsupported BYOK protocol %q: https required", parsed.Scheme)
+	}
+	if parsed.User != nil {
+		return fmt.Errorf("BYOK URL must not include userinfo")
+	}
+	host := parsed.Hostname()
+	port := 443
+	if portStr := parsed.Port(); portStr != "" {
+		parsedPort, portErr := strconv.Atoi(portStr)
+		if portErr != nil {
+			return fmt.Errorf("invalid BYOK port %q", portStr)
+		}
+		port = parsedPort
+	}
+	return byokSSRFProtection.ValidateNetworkTarget(host, port)
+}
+
+func newByokSSRFProtectedHTTPClient(resolver ssrfResolver, proxy func(*http.Request) (*url.URL, error)) *http.Client {
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	netDialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	if proxy == nil {
+		proxy = http.ProxyFromEnvironment
+	}
+	client := &http.Client{
+		Transport: &ssrfProtectedRoundTripper{
+			resolver:      resolver,
+			dialContext:   netDialer.DialContext,
+			getProtection: byokFetchProtection,
+			validateURL:   validateByokDispatchURL,
+			proxy:         proxy,
+			transports:    make(map[string]*http.Transport),
+		},
+		CheckRedirect: checkProtectedFetchRedirect,
+	}
+	if common.RelayTimeout != 0 {
+		client.Timeout = time.Duration(common.RelayTimeout) * time.Second
+	}
+	return client
 }
 
 func currentFetchProtection() (*common.SSRFProtection, bool, error) {
@@ -101,7 +171,11 @@ func (t *ssrfProtectedRoundTripper) RoundTrip(req *http.Request) (*http.Response
 	if req == nil || req.URL == nil {
 		return nil, fmt.Errorf("invalid request")
 	}
-	if err := ValidateSSRFProtectedFetchURL(req.URL.String()); err != nil {
+	validator := t.validateURL
+	if validator == nil {
+		validator = ValidateSSRFProtectedFetchURL
+	}
+	if err := validator(req.URL.String()); err != nil {
 		return nil, err
 	}
 

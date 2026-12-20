@@ -34,7 +34,7 @@ import (
 
 func TestProductModelRoute(t *testing.T) {
 	h := newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 	channel := h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key")
 	channel.HeaderOverride = common.GetPointer(`{"*":""}`)
 	h.install(t, channel)
@@ -157,7 +157,7 @@ func TestProductModelRoute(t *testing.T) {
 
 func TestProductModelUsageOutbox(t *testing.T) {
 	h := newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
 	var seenMu sync.Mutex
 	seen := make(map[string]map[string]any)
@@ -329,7 +329,7 @@ func TestProductModelUsageOutbox(t *testing.T) {
 
 func TestProductModelReplayDuringProviderCall(t *testing.T) {
 	h := newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
 	fixture := newProductRouteFixture(t, channel.Id, "http://127.0.0.1:1", 1)
 	engine := fixture.router(t)
@@ -375,7 +375,7 @@ func TestProductModelReplayDuringProviderCall(t *testing.T) {
 
 func TestProductModelUsageReview(t *testing.T) {
 	h := newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.UserSession{}, &model.AuditLog{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}, &model.UserSession{}, &model.AuditLog{}))
 	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
 	h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -502,7 +502,7 @@ func TestProductModelUsageReview(t *testing.T) {
 
 func TestProductModelRevocationPublishesDuringProvisioning(t *testing.T) {
 	newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 	var snapshot map[string]any
 	allocationStarted := make(chan struct{})
 	finishAllocation := make(chan struct{})
@@ -696,7 +696,7 @@ func (f productRouteFixture) postPath(t *testing.T, engine *gin.Engine, path, ke
 
 func TestProductModelDynamicAllocationSingleflightAndPending(t *testing.T) {
 	h := newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
 
 	var allocCalls atomic.Int32
@@ -852,7 +852,7 @@ func TestProductModelDynamicAllocationSingleflightAndPending(t *testing.T) {
 
 func TestProductModelHealthAndStrictRoutePruning(t *testing.T) {
 	h := newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
 	fixture := newProductRouteFixture(t, channel.Id, "http://127.0.0.1:1", 10)
 	product, err := controller.LoadProductRelay(fixture.configPath, "fixture-metering-key")
@@ -997,7 +997,7 @@ func TestProductModelHealthAndStrictRoutePruning(t *testing.T) {
 
 func TestProductModelMissingIdempotencyKeyReturnsBadRequest(t *testing.T) {
 	h := newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
 	fixture := newProductRouteFixture(t, channel.Id, "http://127.0.0.1:1", 10)
 	engine := fixture.router(t)
@@ -1029,7 +1029,7 @@ func TestProductModelMissingIdempotencyKeyReturnsBadRequest(t *testing.T) {
 
 func TestProductModelIncrementalVerificationSyncAndSnapshotFallback(t *testing.T) {
 	newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 
 	const instance3Cred = "fixture-only-instance-credential-00000003"
 	var mu sync.Mutex
@@ -1207,7 +1207,7 @@ func TestProductModelIncrementalVerificationSyncAndSnapshotFallback(t *testing.T
 
 func TestProductModelMultiModelConfigCompatibility(t *testing.T) {
 	h := newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 	channel := h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key")
 	channel.Models = relayTestModel + ",gpt-4o"
 	h.install(t, channel)
@@ -1281,7 +1281,7 @@ func (r *flushNotifyRecorder) Flush() {
 
 func TestProductModelStreamClientDisconnectPersistsTrailingUsage(t *testing.T) {
 	h := newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
 
 	var ingested []map[string]any
@@ -1421,7 +1421,7 @@ const (
 
 func TestProductModelResponsesEndToEndAndValidation(t *testing.T) {
 	h := newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 	channel := h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key")
 	// Enable channel-level passthrough to prove product Responses disables passthrough and enforces max_output_tokens.
 	channel.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
@@ -1587,7 +1587,7 @@ func TestProductModelResponsesEndToEndAndValidation(t *testing.T) {
 
 func TestProductModelResponsesStreamClientDisconnectPersistsTrailingUsage(t *testing.T) {
 	h := newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
 
 	var ingested []map[string]any
@@ -1705,7 +1705,7 @@ func TestProductModelResponsesStreamClientDisconnectPersistsTrailingUsage(t *tes
 
 func TestProductModelMultiChannelFailoverAndEvidenceIsolation(t *testing.T) {
 	newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 
 	primaryUpstream := newFakeUpstream(t)
 	backupUpstream := newFakeUpstream(t)
@@ -1936,7 +1936,7 @@ func TestProductModelMultiChannelFailoverAndEvidenceIsolation(t *testing.T) {
 	}
 	writeConfig(map[string]any{
 		"issuer": "test-resource", "product_id": "sample-product", "environment": "test", "model": relayTestModel,
-		"channel_ids": []int{deadCh.Id, backupCh.Id},
+		"channel_ids":       []int{deadCh.Id, backupCh.Id},
 		"max_output_tokens": 64, "trust_file": fixture.trustPath,
 		"billing_url": receiver.URL, "partition_id": "relay-test", "billing_account_ids": []string{"sample-payer"},
 	})
@@ -2024,7 +2024,7 @@ func readMultipartFileBytes(t *testing.T, fh *multipart.FileHeader) []byte {
 
 func TestProductModelImagesGenerationsEndToEndAndValidation(t *testing.T) {
 	h := newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 	channel := h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key")
 	// Prove product image route disables channel-level passthrough.
 	channel.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
@@ -2196,7 +2196,7 @@ func TestProductModelImagesGenerationsEndToEndAndValidation(t *testing.T) {
 
 func TestProductModelImagesEditsMultipartAndValidation(t *testing.T) {
 	h := newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
 
 	var seenMu sync.Mutex
@@ -2367,7 +2367,7 @@ func TestProductModelImagesEditsMultipartAndValidation(t *testing.T) {
 
 func TestProductModelImagesEditsMultipartFailover(t *testing.T) {
 	newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 
 	primaryUpstream := newFakeUpstream(t)
 	backupUpstream := newFakeUpstream(t)
@@ -2455,7 +2455,7 @@ func TestProductModelImagesEditsMultipartFailover(t *testing.T) {
 
 func TestProductModelAllocationPreRenewalAndSyncFallbackZero429(t *testing.T) {
 	h := newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
 
 	const step int64 = 5
@@ -2591,7 +2591,7 @@ func TestProductModelAllocationPreRenewalAndSyncFallbackZero429(t *testing.T) {
 
 func TestProductModelAllocationRenewalTransient503AndPermanentRejections(t *testing.T) {
 	h := newRelayHarness(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
 	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
 
 	var mode atomic.Value

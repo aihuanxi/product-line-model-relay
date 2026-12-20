@@ -17,6 +17,8 @@ func SetProductRelayRouter(router *gin.Engine, productRelay *controller.ProductR
 	router.POST(controller.ProductResponsesPath, middleware.RouteTag("relay"), middleware.SystemPerformanceCheck(), productRelay.Responses)
 	router.POST(controller.ProductImagesGenerationsPath, middleware.RouteTag("relay"), middleware.SystemPerformanceCheck(), productRelay.ImagesGenerations)
 	router.POST(controller.ProductImagesEditsPath, middleware.RouteTag("relay"), middleware.SystemPerformanceCheck(), productRelay.ImagesEdits)
+	router.PUT(controller.ProductByokBindingPath, middleware.RouteTag("api"), productRelay.UpsertByokBinding)
+	router.DELETE(controller.ProductByokBindingPath, middleware.RouteTag("api"), productRelay.DeleteByokBinding)
 }
 
 func SetRelayRouter(router *gin.Engine) {

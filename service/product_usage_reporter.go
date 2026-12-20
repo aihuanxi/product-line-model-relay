@@ -51,11 +51,14 @@ func NewProductUsageReporter(baseURL, token string, scope model.ProductCallScope
 }
 
 type productMeasurement struct {
-	Status       string `json:"status"`
-	Reason       string `json:"reason,omitempty"`
-	EvidenceRef  string `json:"evidenceRef,omitempty"`
-	InputTokens  *int64 `json:"inputTokens,omitempty"`
-	OutputTokens *int64 `json:"outputTokens,omitempty"`
+	Status           string `json:"status"`
+	Reason           string `json:"reason,omitempty"`
+	EvidenceRef      string `json:"evidenceRef,omitempty"`
+	InputTokens      *int64 `json:"inputTokens,omitempty"`
+	OutputTokens     *int64 `json:"outputTokens,omitempty"`
+	BillingMode      string `json:"billingMode,omitempty"`
+	ByokProvider     string `json:"byokProvider,omitempty"`
+	ByokCredentialID string `json:"byokCredentialId,omitempty"`
 }
 
 type productUsageEvent struct {
@@ -124,6 +127,11 @@ func (r *ProductUsageReporter) Flush(ctx context.Context) error {
 		}
 		if call.WorkspaceID != "" {
 			event.WorkspaceID = &call.WorkspaceID
+		}
+		if call.BillingMode == "byok" {
+			event.Measurement.BillingMode = "byok"
+			event.Measurement.ByokProvider = call.ByokProvider
+			event.Measurement.ByokCredentialID = call.ByokCredentialID
 		}
 		if call.State == model.ProductCallConfirmed {
 			event.Measurement.Status = "confirmed"

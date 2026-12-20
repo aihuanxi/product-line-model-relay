@@ -2,13 +2,16 @@ package claude
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -98,6 +101,9 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	}
 	if claudeResponse.Type == "message_start" && claudeResponse.Message != nil {
 		info.ObserveResponseModel(claudeResponse.Message.Model)
+		if info.ProductAttempt != nil {
+			_ = captureProductClaudeUsage(info.ProductAttempt, claudeResponse.Message.Id, nil, false)
+		}
 	}
 	if claudeResponse.StopReason != "" {
 		maybeMarkClaudeRefusal(c, info, claudeResponse.StopReason)
@@ -279,7 +285,7 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 	// was streamed, so a refusal before any output keeps its zeros.
 	missingInputUsage := buildOpenAIStyleUsageFromClaudeUsage(claudeInfo.Usage).PromptTokens == 0
 	missingOutputUsage := claudeInfo.Usage.CompletionTokens == 0 && claudeInfo.ResponseText.Len() > 0
-	if missingInputUsage || missingOutputUsage || !claudeInfo.Done {
+	if info.ProductAttempt == nil && (missingInputUsage || missingOutputUsage || !claudeInfo.Done) {
 		if common.DebugEnabled {
 			common.SysLog(common.LogText("claude response usage is not complete, maybe upstream error"))
 		}
@@ -350,6 +356,15 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 	if err != nil {
 		return nil, err
 	}
+	if info.ProductAttempt != nil {
+		outcome := info.StreamStatus.OutcomeSnapshot()
+		if !claudeInfo.Done || outcome.Response != relaycommon.ResponseOutcomeCompleted {
+			return nil, types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgProductIncompleteStream)), types.ErrorCodeBadResponse, http.StatusBadGateway)
+		}
+		if saveErr := captureProductClaudeUsage(info.ProductAttempt, claudeInfo.ResponseId, claudeInfo.Usage, true); saveErr != nil {
+			return nil, types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgProductPersistUsage)), types.ErrorCodeBadResponse, http.StatusServiceUnavailable)
+		}
+	}
 
 	HandleStreamFinalResponse(c, info, claudeInfo)
 	return claudeInfo.Usage, nil
@@ -382,6 +397,11 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		claudeInfo.Usage.PromptTokensDetails.CachedCreationTokens = claudeResponse.Usage.CacheCreationInputTokens
 		claudeInfo.Usage.ClaudeCacheCreation5mTokens = claudeResponse.Usage.GetCacheCreation5mTokens()
 		claudeInfo.Usage.ClaudeCacheCreation1hTokens = claudeResponse.Usage.GetCacheCreation1hTokens()
+	}
+	if info.ProductAttempt != nil {
+		if saveErr := captureProductClaudeUsage(info.ProductAttempt, claudeResponse.Id, claudeInfo.Usage, claudeResponse.Usage != nil); saveErr != nil {
+			return types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgProductPersistUsage)), types.ErrorCodeBadResponse, http.StatusServiceUnavailable)
+		}
 	}
 	var responseData []byte
 	switch info.RelayFormat {
@@ -458,4 +478,31 @@ func ClaudeHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayI
 		return nil, handleErr
 	}
 	return claudeInfo.Usage, nil
+}
+
+func captureProductClaudeUsage(attempt *relaycommon.ProductRelayAttempt, replyID string, usage *dto.Usage, saveUsage bool) error {
+	if attempt == nil || attempt.Usage != nil {
+		return nil
+	}
+	newReply := attempt.ProviderReply == "" && replyID != ""
+	if newReply {
+		attempt.ProviderReply = replyID
+	}
+	if saveUsage && usage != nil {
+		openAIUsage := buildOpenAIStyleUsageFromClaudeUsage(usage)
+		if openAIUsage.PromptTokens >= 0 && openAIUsage.PromptTokens <= math.MaxInt32 &&
+			openAIUsage.CompletionTokens >= 0 && openAIUsage.CompletionTokens <= math.MaxInt32 &&
+			openAIUsage.TotalTokens >= 0 && openAIUsage.TotalTokens <= math.MaxInt32 {
+			attempt.Usage = &relaycommon.ProductTokenUsage{
+				InputTokens:  int64(openAIUsage.PromptTokens),
+				OutputTokens: int64(openAIUsage.CompletionTokens),
+				TotalTokens:  int64(openAIUsage.TotalTokens),
+			}
+			return attempt.SaveEvidence()
+		}
+	}
+	if newReply {
+		_ = attempt.SaveEvidence()
+	}
+	return nil
 }

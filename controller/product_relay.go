@@ -262,7 +262,8 @@ func (r *ProductRelay) executeProductRelay(
 	c *gin.Context,
 	prep *productPreparedRequest,
 	modelName string,
-	dispatch func(c *gin.Context, attempt *relaycommon.ProductRelayAttempt) (*relaycommon.RelayInfo, *types.NewAPIError),
+	isImageEndpoint bool,
+	dispatch func(c *gin.Context, attempt *relaycommon.ProductRelayAttempt, stripLeadingV1 bool) (*relaycommon.RelayInfo, *types.NewAPIError),
 ) {
 	trust := prep.trust
 	grant := prep.grant
@@ -284,6 +285,46 @@ func (r *ProductRelay) executeProductRelay(
 	deadline := admittedAt.Add(productCallTimeout)
 	callID := sha256.Sum256([]byte(grant.Environment + "\x00" + grant.ProductID + "\x00" + grant.Subject + "\x00" + prep.idempotencyKey))
 	callIDHex := hex.EncodeToString(callID[:])
+
+	plan, byokStatus, byokCode, byokMsgKey := r.resolveByokPlan(c, grant.BillingAccountID, modelName)
+	if byokStatus != 0 {
+		productError(c, byokStatus, byokCode, byokMsgKey)
+		return
+	}
+	if plan.active != nil {
+		if isImageEndpoint && plan.active.Provider == model.ProductByokProviderAnthropic {
+			productError(c, http.StatusBadRequest, "invalid_request_error", i18n.MsgProductByokAnthropicImageUnsupported)
+			return
+		}
+		plainKey, decErr := plan.active.DecryptAPIKey()
+		if decErr != nil {
+			logger.LogError(c, "unable to decrypt product BYOK credential "+plan.active.CredentialID)
+			productError(c, http.StatusServiceUnavailable, "byok_encryption_unavailable", i18n.MsgProductByokEncryptionUnavailable)
+			return
+		}
+		syntheticCh, stripV1, buildErr := buildSyntheticByokChannel(*plan.active, plainKey, modelName)
+		if buildErr != nil {
+			logger.LogError(c, "unable to build product BYOK channel "+plan.active.CredentialID)
+			productError(c, http.StatusServiceUnavailable, "product_channel_unavailable", i18n.MsgProductChannelUnavailable)
+			return
+		}
+		plan.channel = syntheticCh
+		plan.stripLeadingV1 = stripV1
+	} else if plan.hasDisabledReject {
+		existing, found, findErr := model.FindProductModelCall(c.Request.Context(), callIDHex)
+		if findErr != nil {
+			logger.LogError(c, "unable to read product model admission")
+			productError(c, http.StatusServiceUnavailable, "product_metering_unavailable", i18n.MsgProductRecordCall)
+			return
+		}
+		if found {
+			writeProductReplay(c, existing, prep.bodyHash, grant)
+			return
+		}
+		productError(c, http.StatusForbidden, "product_byok_disabled", i18n.MsgProductByokDisabled)
+		return
+	}
+
 	allocation, hasAllocation := trust.material.Allocations[grant.BillingAccountID]
 	if !hasAllocation {
 		existing, found, err := model.FindProductModelCall(c.Request.Context(), callIDHex)
@@ -314,6 +355,18 @@ func (r *ProductRelay) executeProductRelay(
 			return
 		}
 	}
+	billingMode := ""
+	byokCredentialID := ""
+	byokProvider := ""
+	byokKeyVersion := 0
+	initialChannelID := r.config.ChannelID
+	if plan.active != nil {
+		billingMode = "byok"
+		byokCredentialID = plan.active.CredentialID
+		byokProvider = plan.active.Provider
+		byokKeyVersion = plan.active.KeyVersion
+		initialChannelID = 0
+	}
 	scope := model.ProductCallScope{ProductID: grant.ProductID, Environment: grant.Environment, PartitionID: r.config.PartitionID}
 	beginCall := func(alloc productAllocation) (model.ProductModelCall, bool, int64, error) {
 		allocationKey := sha256.Sum256([]byte(grant.Environment + "\x00" + grant.ProductID + "\x00" + alloc.ID))
@@ -321,7 +374,8 @@ func (r *ProductRelay) executeProductRelay(
 			CallID: callIDHex, AttemptID: uuid.NewString(), RequestHash: prep.bodyHash, State: model.ProductCallInFlight,
 			ProductID: grant.ProductID, Environment: grant.Environment, DeliveryScope: scope.Key(), ProductUserID: grant.Subject,
 			WorkspaceID: grant.WorkspaceID, BillingAccountID: grant.BillingAccountID, OrganizationID: grant.OrganizationID, InstanceID: grant.InstanceID,
-			AccessID: grant.AccessID, IssuanceID: grant.ID, AllocationID: alloc.ID, Model: modelName, ChannelID: r.config.ChannelID,
+			AccessID: grant.AccessID, IssuanceID: grant.ID, AllocationID: alloc.ID, Model: modelName, ChannelID: initialChannelID,
+			BillingMode: billingMode, ByokCredentialID: byokCredentialID, ByokProvider: byokProvider, ByokKeyVersion: byokKeyVersion,
 			CreatedAt:   admittedAt.UnixMilli(),
 			ReviewAfter: deadline.Add(30 * time.Second).Unix(),
 		}, hex.EncodeToString(allocationKey[:]), alloc.AdmissionLimit)
@@ -379,9 +433,11 @@ func (r *ProductRelay) executeProductRelay(
 	upstreamContext, cancelUpstream := context.WithDeadline(context.Background(), deadline)
 	defer cancelUpstream()
 	attempt := &relaycommon.ProductRelayAttempt{
-		ID:              call.AttemptID,
-		UpstreamContext: upstreamContext,
-		DrainTimeout:    productStreamDrainTimeout,
+		ID:                call.AttemptID,
+		UpstreamContext:   upstreamContext,
+		DrainTimeout:      productStreamDrainTimeout,
+		ByokSSRFProtected: plan.channel != nil && !(r.allowTestLoopbackByok && isLoopbackBaseURL(plan.channel.GetBaseURL())),
+		ByokDialResolver:  r.byokDialResolver,
 	}
 	usageSaved := false
 	hadAmbiguousDispatch := false
@@ -444,7 +500,14 @@ func (r *ProductRelay) executeProductRelay(
 		}
 	}()
 
-	candidates := r.selectProductChannels(modelName)
+	var candidates []*model.Channel
+	stripLeadingV1 := false
+	if plan.channel != nil {
+		candidates = []*model.Channel{plan.channel}
+		stripLeadingV1 = plan.stripLeadingV1
+	} else {
+		candidates = r.selectProductChannels(modelName)
+	}
 	if len(candidates) == 0 {
 		productError(c, http.StatusServiceUnavailable, "product_channel_unavailable", i18n.MsgProductChannelUnavailable)
 		return
@@ -477,7 +540,7 @@ func (r *ProductRelay) executeProductRelay(
 			return
 		}
 
-		info, apiErr := dispatch(c, attempt)
+		info, apiErr := dispatch(c, attempt, stripLeadingV1)
 		if apiErr == nil {
 			return
 		}
@@ -555,10 +618,14 @@ func (r *ProductRelay) Chat(c *gin.Context) {
 		request.MaxTokens = &limit
 	}
 
-	r.executeProductRelay(c, prep, request.Model, func(c *gin.Context, attempt *relaycommon.ProductRelayAttempt) (*relaycommon.RelayInfo, *types.NewAPIError) {
+	r.executeProductRelay(c, prep, request.Model, false, func(c *gin.Context, attempt *relaycommon.ProductRelayAttempt, stripLeadingV1 bool) (*relaycommon.RelayInfo, *types.NewAPIError) {
 		info := relaycommon.GenRelayInfoOpenAI(c, request)
 		info.RelayMode = relayconstant.RelayModeChatCompletions
-		info.RequestURLPath = "/v1/chat/completions"
+		requestURLPath := "/v1/chat/completions"
+		if stripLeadingV1 {
+			requestURLPath = strings.TrimPrefix(requestURLPath, "/v1")
+		}
+		info.RequestURLPath = requestURLPath
 		info.ProductAttempt = attempt
 		return info, relay.TextHelper(c, info)
 	})
@@ -599,10 +666,14 @@ func (r *ProductRelay) Responses(c *gin.Context) {
 		request.MaxOutputTokens = &limit
 	}
 
-	r.executeProductRelay(c, prep, request.Model, func(c *gin.Context, attempt *relaycommon.ProductRelayAttempt) (*relaycommon.RelayInfo, *types.NewAPIError) {
+	r.executeProductRelay(c, prep, request.Model, false, func(c *gin.Context, attempt *relaycommon.ProductRelayAttempt, stripLeadingV1 bool) (*relaycommon.RelayInfo, *types.NewAPIError) {
 		info := relaycommon.GenRelayInfoResponses(c, request)
 		info.RelayMode = relayconstant.RelayModeResponses
-		info.RequestURLPath = "/v1/responses"
+		requestURLPath := "/v1/responses"
+		if stripLeadingV1 {
+			requestURLPath = strings.TrimPrefix(requestURLPath, "/v1")
+		}
+		info.RequestURLPath = requestURLPath
 		info.ProductAttempt = attempt
 		return info, relay.ResponsesHelper(c, info)
 	})
@@ -730,10 +801,14 @@ func (r *ProductRelay) ImagesGenerations(c *gin.Context) {
 		return
 	}
 
-	r.executeProductRelay(c, prep, request.Model, func(c *gin.Context, attempt *relaycommon.ProductRelayAttempt) (*relaycommon.RelayInfo, *types.NewAPIError) {
+	r.executeProductRelay(c, prep, request.Model, true, func(c *gin.Context, attempt *relaycommon.ProductRelayAttempt, stripLeadingV1 bool) (*relaycommon.RelayInfo, *types.NewAPIError) {
 		info := relaycommon.GenRelayInfoImage(c, request)
 		info.RelayMode = relayconstant.RelayModeImagesGenerations
-		info.RequestURLPath = "/v1/images/generations"
+		requestURLPath := "/v1/images/generations"
+		if stripLeadingV1 {
+			requestURLPath = strings.TrimPrefix(requestURLPath, "/v1")
+		}
+		info.RequestURLPath = requestURLPath
 		info.ProductAttempt = attempt
 		return info, relay.ImageHelper(c, info)
 	})
@@ -785,14 +860,18 @@ func (r *ProductRelay) ImagesEdits(c *gin.Context) {
 	}
 
 	origContentType := prep.contentType
-	r.executeProductRelay(c, prep, request.Model, func(c *gin.Context, attempt *relaycommon.ProductRelayAttempt) (*relaycommon.RelayInfo, *types.NewAPIError) {
+	r.executeProductRelay(c, prep, request.Model, true, func(c *gin.Context, attempt *relaycommon.ProductRelayAttempt, stripLeadingV1 bool) (*relaycommon.RelayInfo, *types.NewAPIError) {
 		if prep.isMultipart {
 			c.Request.Header.Set("Content-Type", origContentType)
 			c.Request.MultipartForm = origMultipartForm
 		}
 		info := relaycommon.GenRelayInfoImage(c, request)
 		info.RelayMode = relayconstant.RelayModeImagesEdits
-		info.RequestURLPath = "/v1/images/edits"
+		requestURLPath := "/v1/images/edits"
+		if stripLeadingV1 {
+			requestURLPath = strings.TrimPrefix(requestURLPath, "/v1")
+		}
+		info.RequestURLPath = requestURLPath
 		info.ProductAttempt = attempt
 		return info, relay.ImageHelper(c, info)
 	})

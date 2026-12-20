@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -90,16 +91,18 @@ const (
 // ProductRelayAttempt carries provider evidence to the local metering record.
 // The authorization and customer attribution stay at the product entry point.
 type ProductRelayAttempt struct {
-	ID              string
-	UpstreamContext context.Context
-	DrainTimeout    time.Duration
-	Dispatched      bool
-	UpstreamStatus  int
-	UpstreamModel   string
-	ProviderRequest string
-	ProviderReply   string
-	Usage           *ProductTokenUsage
-	SaveEvidence    func() error
+	ID                string
+	UpstreamContext   context.Context
+	DrainTimeout      time.Duration
+	Dispatched        bool
+	UpstreamStatus    int
+	UpstreamModel     string
+	ProviderRequest   string
+	ProviderReply     string
+	Usage             *ProductTokenUsage
+	SaveEvidence      func() error
+	ByokSSRFProtected bool
+	ByokDialResolver  func(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
 type ProductTokenUsage struct {
