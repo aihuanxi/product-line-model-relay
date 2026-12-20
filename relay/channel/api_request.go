@@ -567,9 +567,18 @@ func keepUpstreamRedirectResponse(_ *http.Request, _ []*http.Request) error {
 }
 
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
-	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
-	if err != nil {
-		return nil, fmt.Errorf("new proxy http client failed: %w", err)
+	var client *http.Client
+	var err error
+	if info != nil && info.ProductAttempt != nil && info.ProductAttempt.ByokSSRFProtected {
+		client = service.GetByokSSRFProtectedHTTPClient(info.ProductAttempt.ByokDialResolver)
+		if info.ProductAttempt.ByokDialResolver != nil {
+			defer client.CloseIdleConnections()
+		}
+	} else {
+		client, err = service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
+		if err != nil {
+			return nil, fmt.Errorf("new proxy http client failed: %w", err)
+		}
 	}
 	// Clients are cached and shared across channels, so override redirect
 	// behavior on a shallow copy instead of mutating the cached client. This

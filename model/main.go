@@ -378,6 +378,7 @@ func migrateDB() error {
 		&UserAccessToken{},
 		&ProductModelCall{},
 		&ProductModelAllocation{},
+		&ProductByokBinding{},
 	)
 	if err != nil {
 		return err

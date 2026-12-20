@@ -53,6 +53,10 @@ type ProductModelCall struct {
 	Model            string `gorm:"size:255;not null"`
 	ChannelID        int
 	UpstreamModel    string `gorm:"size:255"`
+	BillingMode      string `gorm:"size:16;not null;default:''"`
+	ByokCredentialID string `gorm:"size:128;not null;default:''"`
+	ByokProvider     string `gorm:"size:32;not null;default:''"`
+	ByokKeyVersion   int    `gorm:"not null;default:0"`
 	ProviderRequest  string `gorm:"size:128"`
 	ProviderReply    string `gorm:"size:128"`
 	ReviewEvidence   string `gorm:"size:128;not null;default:''"`

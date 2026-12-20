@@ -28,6 +28,9 @@ func shouldCloseActiveWebSocketsAfterDisable(channelId int) (bool, *model.Channe
 
 // disable & notify
 func DisableChannel(channelError types.ChannelError, reason string) {
+	if channelError.ChannelId <= 0 {
+		return
+	}
 	common.SysLog(common.LogText("channel %q (#%d) failed, disabling it, reason: %s", channelError.ChannelName, channelError.ChannelId, common.LocalLogPreview(reason)))
 
 	// 检查是否启用自动禁用功能
@@ -53,6 +56,9 @@ func DisableChannel(channelError types.ChannelError, reason string) {
 }
 
 func EnableChannel(channelId int, usingKey string, channelName string) {
+	if channelId <= 0 {
+		return
+	}
 	success := model.UpdateChannelStatus(channelId, usingKey, common.ChannelStatusEnabled, "")
 	if success {
 		params := map[string]any{"Name": channelName, "Id": channelId}

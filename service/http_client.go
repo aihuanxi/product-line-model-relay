@@ -21,9 +21,11 @@ import (
 )
 
 var (
-	httpClient              *http.Client
-	ssrfProtectedHTTPClient *http.Client
-	proxyClients            = proxyHTTPClientCache{
+	httpClient                  *http.Client
+	ssrfProtectedHTTPClient     *http.Client
+	byokSSRFProtectedHTTPClient *http.Client
+	byokSSRFClientOnce          sync.Once
+	proxyClients                = proxyHTTPClientCache{
 		clients: make(map[string]*http.Client),
 		aliases: make(map[string]string),
 	}
@@ -149,6 +151,9 @@ func InitHttpClient() {
 	httpClient = newDirectHTTPClient(policy, nil)
 	proxyClients.store(clientCacheKey("", policy), httpClient)
 	ssrfProtectedHTTPClient = newProtectedFetchHTTPClient()
+	byokSSRFClientOnce.Do(func() {
+		byokSSRFProtectedHTTPClient = newByokSSRFProtectedHTTPClient(nil, nil)
+	})
 }
 
 // GetHttpClient returns the general outbound client used by relay/provider
@@ -169,6 +174,20 @@ func GetSSRFProtectedHTTPClient() *http.Client {
 		return GetHttpClient()
 	}
 	return ssrfProtectedHTTPClient
+}
+
+// GetByokSSRFProtectedHTTPClient returns an HTTPS-only SSRF-protected HTTP client
+// whose dial-time IP validator cannot be disabled by runtime fetch settings.
+func GetByokSSRFProtectedHTTPClient(customResolver func(ctx context.Context, host string) ([]net.IPAddr, error)) *http.Client {
+	if customResolver != nil {
+		return newByokSSRFProtectedHTTPClient(funcSSRFResolver(customResolver), func(*http.Request) (*url.URL, error) {
+			return nil, nil
+		})
+	}
+	byokSSRFClientOnce.Do(func() {
+		byokSSRFProtectedHTTPClient = newByokSSRFProtectedHTTPClient(nil, nil)
+	})
+	return byokSSRFProtectedHTTPClient
 }
 
 func newProxyURLConfig(parsedURL *url.URL) *proxyURLConfig {
