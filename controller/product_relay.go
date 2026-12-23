@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
@@ -55,11 +57,52 @@ type productPreparedRequest struct {
 	isMultipart    bool
 }
 
+// productCandidateSnapshot holds every stored column that belongs to one candidate.
 type productCandidateSnapshot struct {
 	ChannelID       int
 	ProviderRequest string
 	ProviderReply   string
 	UpstreamModel   string
+	Evidence        model.ProductCallEvidence
+}
+
+func snapshotProductCandidate(channelID int, keyIndex *int, attempt *relaycommon.ProductRelayAttempt) productCandidateSnapshot {
+	snapshot := productCandidateSnapshot{ChannelID: channelID}
+	if validProductID(attempt.ProviderRequest) {
+		snapshot.ProviderRequest = attempt.ProviderRequest
+	}
+	if validProductID(attempt.ProviderReply) {
+		snapshot.ProviderReply = attempt.ProviderReply
+	}
+	if len(attempt.UpstreamModel) <= 255 {
+		snapshot.UpstreamModel = attempt.UpstreamModel
+	}
+	observed := attempt.Evidence
+	snapshot.Evidence = model.ProductCallEvidence{
+		CacheReadTokens: observed.CacheReadTokens, CacheWriteTokens: observed.CacheWriteTokens, ChannelKeyIndex: keyIndex,
+	}
+	if observed.Usage != "" {
+		snapshot.Evidence.ProviderUsage = &observed.Usage
+	}
+	if observed.UsageStatus != "" {
+		snapshot.Evidence.ProviderUsageStatus = &observed.UsageStatus
+	}
+	if storableResponseModel(observed.ResponseModel) {
+		snapshot.Evidence.ResponseModel = &observed.ResponseModel
+	}
+	return snapshot
+}
+
+// storableResponseModel rejects text a supported database could refuse, such as
+// NUL on PostgreSQL or four-byte characters on MySQL utf8. That error would
+// lose the whole usage record.
+func storableResponseModel(name string) bool {
+	if name == "" || utf8.RuneCountInString(name) > 255 {
+		return false
+	}
+	return !strings.ContainsFunc(name, func(char rune) bool {
+		return char == utf8.RuneError || char > 0xFFFF || !unicode.IsPrint(char)
+	})
 }
 
 func validProductID(value string) bool {
@@ -442,37 +485,49 @@ func (r *ProductRelay) executeProductRelay(
 	usageSaved := false
 	hadAmbiguousDispatch := false
 	var ambiguousSnapshot productCandidateSnapshot
-	persist := func(state string) error {
+	var channelKeyIndex *int
+	dispatchedSends, ambiguousSends := 0, 0
+	// A definite rejection or recorded usage settles a send; anything else leaves its result unknown.
+	countSends := func() (int, int) {
+		if attempt.HeadersWritten == nil || !attempt.HeadersWritten.Load() {
+			return dispatchedSends, ambiguousSends
+		}
+		if attempt.Usage != nil || isDefiniteRejectionStatus(attempt.UpstreamStatus) {
+			return dispatchedSends + 1, ambiguousSends
+		}
+		return dispatchedSends + 1, ambiguousSends + 1
+	}
+	// concludeCandidate is for a finished candidate: only then does a successful
+	// response without usage mean the upstream never reported any.
+	concludeCandidate := func() productCandidateSnapshot {
+		if attempt.Evidence.UsageStatus == "" && attempt.UpstreamStatus == http.StatusOK {
+			attempt.Evidence.UsageStatus = relaycommon.ProductUsageAbsent
+		}
+		return snapshotProductCandidate(call.ChannelID, channelKeyIndex, attempt)
+	}
+	persist := func(state string, candidate productCandidateSnapshot) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		if validProductID(attempt.ProviderRequest) {
-			call.ProviderRequest = attempt.ProviderRequest
-		} else {
-			call.ProviderRequest = ""
-		}
-		if validProductID(attempt.ProviderReply) {
-			call.ProviderReply = attempt.ProviderReply
-		} else {
-			call.ProviderReply = ""
-		}
-		if len(attempt.UpstreamModel) <= 255 {
-			call.UpstreamModel = attempt.UpstreamModel
-		} else {
-			call.UpstreamModel = ""
-		}
+		call.ChannelID = candidate.ChannelID
+		call.ProviderRequest = candidate.ProviderRequest
+		call.ProviderReply = candidate.ProviderReply
+		call.UpstreamModel = candidate.UpstreamModel
+		call.ProductCallEvidence = candidate.Evidence
 		if attempt.Usage != nil {
 			call.InputTokens, call.OutputTokens, call.TotalTokens = &attempt.Usage.InputTokens, &attempt.Usage.OutputTokens, &attempt.Usage.TotalTokens
 		}
 		if state == model.ProductCallInFlight {
 			return call.RecordProviderEvidence(ctx)
 		}
+		sends, ambiguous := countSends()
+		call.DispatchedSends, call.AmbiguousSends = &sends, &ambiguous
 		return call.Finish(ctx, state)
 	}
 	attempt.SaveEvidence = func() error {
 		if attempt.Usage == nil {
-			return persist(model.ProductCallInFlight)
+			return persist(model.ProductCallInFlight, snapshotProductCandidate(call.ChannelID, channelKeyIndex, attempt))
 		}
-		err := persist(model.ProductCallConfirmed)
+		err := persist(model.ProductCallConfirmed, concludeCandidate())
 		usageSaved = err == nil
 		return err
 	}
@@ -481,21 +536,15 @@ func (r *ProductRelay) executeProductRelay(
 			return
 		}
 		state := model.ProductCallPendingReview
+		candidate := concludeCandidate()
 		if attempt.Usage != nil {
 			state = model.ProductCallConfirmed
 		} else if hadAmbiguousDispatch {
-			call.ChannelID = ambiguousSnapshot.ChannelID
-			call.ProviderRequest = ""
-			call.ProviderReply = ""
-			call.UpstreamModel = ""
-			attempt.ProviderRequest = ambiguousSnapshot.ProviderRequest
-			attempt.ProviderReply = ambiguousSnapshot.ProviderReply
-			attempt.UpstreamModel = ambiguousSnapshot.UpstreamModel
-			state = model.ProductCallPendingReview
+			candidate = ambiguousSnapshot
 		} else if !attempt.Dispatched || isDefiniteRejectionStatus(attempt.UpstreamStatus) {
 			state = model.ProductCallRejected
 		}
-		if err := persist(state); err != nil {
+		if err := persist(state, candidate); err != nil {
 			logger.LogError(c, "unable to finish product model attempt "+call.AttemptID)
 		}
 	}()
@@ -520,17 +569,18 @@ func (r *ProductRelay) executeProductRelay(
 		common.SetContextKey(c, constant.ContextKeyChannelMultiKeyIndex, 0)
 		c.Set(common.UpstreamRequestIdKey, "")
 
+		dispatchedSends, ambiguousSends = countSends()
+		attempt.HeadersWritten = nil
 		attempt.Dispatched = false
 		attempt.UpstreamStatus = 0
 		attempt.UpstreamModel = ""
 		attempt.ProviderRequest = ""
 		attempt.ProviderReply = ""
 		attempt.Usage = nil
+		attempt.Evidence = relaycommon.ProductProviderEvidence{}
 
 		call.ChannelID = ch.Id
-		call.ProviderRequest = ""
-		call.ProviderReply = ""
-		call.UpstreamModel = ""
+		channelKeyIndex = nil
 
 		if setupErr := middleware.SetupContextForSelectedChannel(c, ch, modelName); setupErr != nil {
 			if i+1 < len(candidates) && !c.Writer.Written() && attempt.Usage == nil && c.Request.Context().Err() == nil {
@@ -538,6 +588,11 @@ func (r *ProductRelay) executeProductRelay(
 			}
 			productError(c, http.StatusServiceUnavailable, "product_channel_unavailable", i18n.MsgProductChannelUnavailable)
 			return
+		}
+
+		if ch.ChannelInfo.IsMultiKey {
+			index := common.GetContextKeyInt(c, constant.ContextKeyChannelMultiKeyIndex)
+			channelKeyIndex = &index
 		}
 
 		info, apiErr := dispatch(c, attempt, stripLeadingV1)
@@ -549,12 +604,7 @@ func (r *ProductRelay) executeProductRelay(
 
 		if attempt.Dispatched && !isDefiniteRejectionStatus(attempt.UpstreamStatus) && !hadAmbiguousDispatch {
 			hadAmbiguousDispatch = true
-			ambiguousSnapshot = productCandidateSnapshot{
-				ChannelID:       ch.Id,
-				ProviderRequest: attempt.ProviderRequest,
-				ProviderReply:   attempt.ProviderReply,
-				UpstreamModel:   attempt.UpstreamModel,
-			}
+			ambiguousSnapshot = concludeCandidate()
 		}
 
 		if i+1 < len(candidates) &&

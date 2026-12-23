@@ -30,6 +30,7 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
+	info.ProductAttempt.ObserveResponsesResponse(responseBody, false)
 	err = common.Unmarshal(responseBody, &responsesResponse)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
@@ -92,6 +93,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if info.ProductAttempt != nil {
+			info.ProductAttempt.ObserveResponsesResponse(common.StringToByteSlice(data), true)
 			if err := captureProductResponsesUsage(info.ProductAttempt, common.StringToByteSlice(data), true); err != nil {
 				productMeteringErr = err
 			}
@@ -182,12 +184,7 @@ func captureProductResponsesUsage(attempt *relaycommon.ProductRelayAttempt, raw 
 	if err := common.Unmarshal(raw, &event); err != nil || event.Response == nil {
 		return nil
 	}
-	terminal := false
-	switch event.Type {
-	case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
-		terminal = true
-	}
-	return recordProductResponsesUsage(attempt, event.Response.ID, terminal, event.Response.Usage)
+	return recordProductResponsesUsage(attempt, event.Response.ID, relaycommon.IsTerminalResponsesEvent(event.Type), event.Response.Usage)
 }
 
 func recordProductResponsesUsage(attempt *relaycommon.ProductRelayAttempt, replyID string, terminal bool, counts *productResponsesUsageCounts) error {

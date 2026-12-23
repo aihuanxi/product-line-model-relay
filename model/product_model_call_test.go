@@ -89,3 +89,31 @@ func TestBeginProductModelCallAdmittedAndRollbackOnExhausted(t *testing.T) {
 	assert.Equal(t, int64(4), admitted)
 	assert.Equal(t, "attempt-4-retry", stored.AttemptID)
 }
+
+func TestProductModelCallExpiredReviewLeavesSendCountsUnrecorded(t *testing.T) {
+	openProductModelCallTestDB(t)
+	ctx := t.Context()
+	scope := ProductCallScope{ProductID: "sample-product", Environment: "test", PartitionID: "p1"}
+	call, chosen, _, err := BeginProductModelCall(ctx, ProductModelCall{
+		CallID: "crashed", AttemptID: "crashed-attempt", ProductID: scope.ProductID, Environment: scope.Environment,
+		DeliveryScope: scope.Key(), State: ProductCallInFlight, ReviewAfter: 10,
+	}, "alloc-crashed", 1)
+	require.NoError(t, err)
+	require.True(t, chosen)
+
+	keyIndex, sends := 0, 1
+	call.ChannelID, call.ChannelKeyIndex, call.DispatchedSends, call.AmbiguousSends = 7, &keyIndex, &sends, &sends
+	require.NoError(t, call.RecordProviderEvidence(ctx))
+	require.NoError(t, scope.ReviewExpired(ctx, 11))
+
+	stored, found, err := FindProductModelCall(ctx, "crashed")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, ProductCallPendingReview, stored.State)
+	assert.Equal(t, 7, stored.ChannelID)
+	assert.Equal(t, &keyIndex, stored.ChannelKeyIndex)
+	assert.Nil(t, stored.DispatchedSends)
+	assert.Nil(t, stored.AmbiguousSends)
+	assert.Nil(t, stored.ProviderUsageStatus)
+	assert.Nil(t, stored.CacheReadTokens)
+}

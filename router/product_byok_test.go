@@ -737,3 +737,86 @@ func TestProductByokDNSRebindingBlockedAtDialTime(t *testing.T) {
 		})
 	}
 }
+
+func TestProductByokClaudeProviderUsageEvidence(t *testing.T) {
+	setupByokTestEnv(t)
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
+	platform := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "platform-secret-key"))
+	fixture := newProductRouteFixture(t, platform.Id, "http://127.0.0.1:1", 100)
+	engine, _ := newByokRouterAndProduct(t, fixture)
+	claude := newFakeUpstream(t)
+	const requested, served = "claude-3-5-sonnet-latest", "claude-3-5-sonnet-20241022"
+	require.Equal(t, http.StatusOK, putByokRequest(t, engine, "sample-payer", "anthropic", testByokSyncToken, map[string]any{
+		"productId": "sample-product", "environment": "test", "credentialId": "cred-evidence",
+		"baseUrl": claude.URL, "apiKey": "sk-ant-evidence", "defaultModel": requested, "keyVersion": 1, "status": "active",
+	}).Code)
+	n := common.GetPointer[int64]
+
+	for name, tc := range map[string]struct {
+		usage       string // non-stream usage; empty means a stream of start and deltas
+		start       string
+		deltas      []string
+		want        string
+		read, write *int64
+		input       int64
+	}{
+		"json with ttl split": {
+			usage: `{"input_tokens":10,"output_tokens":6,"cache_read_input_tokens":100,"cache_creation_input_tokens":30,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20},"service_tier":"standard"}`,
+			want:  `{"input_tokens":10,"output_tokens":6,"cache_read_input_tokens":100,"cache_creation_input_tokens":30,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20}}`,
+			read:  n(100), write: n(30), input: 140,
+		},
+		"json with only the split": {
+			usage: `{"input_tokens":10,"output_tokens":6,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20}}`,
+			want:  `{"input_tokens":10,"output_tokens":6,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20}}`,
+			write: n(30), input: 40,
+		},
+		"stream keeps the start when a delta reports zero": {
+			start:  `{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":100,"cache_creation_input_tokens":0}`,
+			deltas: []string{`{"output_tokens":3}`, `{"output_tokens":6,"cache_read_input_tokens":0}`},
+			want:   `{"message_start":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":100,"cache_creation_input_tokens":0},"message_delta":{"output_tokens":6,"cache_read_input_tokens":0}}`,
+			read:   n(100), write: n(0), input: 110,
+		},
+		"stream reports cache only in the delta": {
+			deltas: []string{`{"input_tokens":10,"output_tokens":6,"cache_read_input_tokens":70,"cache_creation":{"ephemeral_1h_input_tokens":5}}`},
+			want:   `{"message_delta":{"input_tokens":10,"output_tokens":6,"cache_read_input_tokens":70,"cache_creation":{"ephemeral_1h_input_tokens":5}}}`,
+			read:   n(70), write: n(5), input: 85,
+		},
+	} {
+		for path, body := range map[string]string{controller.ProductChatPath: relayTestBody, controller.ProductResponsesPath: responsesTestBody} {
+			t.Run(name+path, func(t *testing.T) {
+				claude.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+					if tc.usage != "" {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, `{"id":"msg_e","type":"message","role":"assistant","model":"`+served+`","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":`+tc.usage+`}`)
+						return
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					usage := ""
+					if tc.start != "" {
+						usage = `,"usage":` + tc.start
+					}
+					_, _ = io.WriteString(w, `data: {"type":"message_start","message":{"id":"msg_e","type":"message","role":"assistant","model":"`+served+`"`+usage+"}}\n\n"+
+						`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`+"\n\n"+
+						`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`+"\n\n"+
+						`data: {"type":"content_block_stop","index":0}`+"\n\n")
+					for _, delta := range tc.deltas {
+						_, _ = io.WriteString(w, `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":`+delta+"}\n\n")
+					}
+					_, _ = io.WriteString(w, `data: {"type":"message_stop"}`+"\n\n")
+				}
+				if tc.usage == "" {
+					body = strings.TrimSuffix(body, "}") + `,"stream":true}`
+				}
+				call := storedProductCall(t, fixture.postPath(t, engine, path, strings.ReplaceAll(name+path, " ", "-"), body))
+
+				assert.Equal(t, model.ProductCallConfirmed, call.State)
+				assertProductEvidence(t, call, productEvidenceWant{usage: tc.want, status: "stored", model: served, cacheRead: tc.read, cacheWrite: tc.write})
+				assert.Equal(t, requested, call.UpstreamModel)
+				assert.Equal(t, &tc.input, call.InputTokens)
+				assert.Nil(t, call.ChannelKeyIndex)
+				assertProductSends(t, call, 1, 0)
+			})
+		}
+	}
+}
