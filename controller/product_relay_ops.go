@@ -34,6 +34,8 @@ const (
 type productRelayCallRow struct {
 	CallID        string `gorm:"column:call_id"`
 	ProductID     string `gorm:"column:product_id"`
+	CorrelationID string `gorm:"column:correlation_id"`
+	TraceID       string `gorm:"column:trace_id"`
 	ProductUserID string `gorm:"column:product_user_id"`
 	Model         string `gorm:"column:model"`
 	BillingMode   string `gorm:"column:billing_mode"`
@@ -49,6 +51,8 @@ type productRelayCallItem struct {
 	ID                   string   `json:"id"`
 	Timestamp            string   `json:"timestamp"`
 	ExternalRcpProductID string   `json:"externalRcpProductId"`
+	CorrelationID        string   `json:"correlationId,omitempty"`
+	TraceID              string   `json:"traceId,omitempty"`
 	ProductUserID        string   `json:"productUserId"`
 	Model                string   `json:"model"`
 	Provider             string   `json:"provider,omitempty"`
@@ -215,11 +219,36 @@ func (r *ProductRelay) ListCalls(c *gin.Context) {
 		byokJSONError(c, http.StatusBadRequest, "invalid_request", "limit must be an integer between 1 and 200.")
 		return
 	}
+	rawCorrelationID := strings.TrimSpace(c.Query("correlationId"))
+	correlationID := ""
+	if rawCorrelationID != "" {
+		correlationID = parseProductTraceIdentifier(rawCorrelationID)
+		if correlationID == "" {
+			byokJSONError(c, http.StatusBadRequest, "invalid_request", "correlationId must match /^[A-Za-z0-9._:-]{1,128}$/.")
+			return
+		}
+	}
+	rawTraceID := strings.TrimSpace(c.Query("traceId"))
+	traceID := ""
+	if rawTraceID != "" {
+		traceID = parseProductTraceIdentifier(rawTraceID)
+		if traceID == "" {
+			byokJSONError(c, http.StatusBadRequest, "invalid_request", "traceId must match /^[A-Za-z0-9._:-]{1,128}$/.")
+			return
+		}
+	}
 
 	query := model.DB.WithContext(c.Request.Context()).
 		Model(&model.ProductModelCall{}).
-		Select("call_id, product_id, product_user_id, model, billing_mode, byok_provider, state, input_tokens, output_tokens, created_at, finished_at").
+		Select("call_id, product_id, correlation_id, trace_id, product_user_id, model, billing_mode, byok_provider, state, input_tokens, output_tokens, created_at, finished_at").
 		Where("product_id IN ?", productIDs)
+
+	if correlationID != "" {
+		query = query.Where("correlation_id = ?", correlationID)
+	}
+	if traceID != "" {
+		query = query.Where("trace_id = ?", traceID)
+	}
 
 	switch source {
 	case productRelaySourceHosted:
@@ -252,6 +281,8 @@ func (r *ProductRelay) ListCalls(c *gin.Context) {
 			ID:                   row.CallID,
 			Timestamp:            time.UnixMilli(row.CreatedAt).UTC().Format(time.RFC3339Nano),
 			ExternalRcpProductID: row.ProductID,
+			CorrelationID:        strings.TrimSpace(row.CorrelationID),
+			TraceID:              strings.TrimSpace(row.TraceID),
 			ProductUserID:        row.ProductUserID,
 			Model:                row.Model,
 			Provider:             strings.TrimSpace(row.ByokProvider),
@@ -266,8 +297,9 @@ func (r *ProductRelay) ListCalls(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"logsStatus": "ok",
-		"items":      items,
+		"logsStatus":                "ok",
+		"correlationIndexSupported": true,
+		"items":                     items,
 	})
 }
 

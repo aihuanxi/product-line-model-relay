@@ -256,6 +256,125 @@ func TestProductRelayListCallsFilteringLatencyAndStatus(t *testing.T) {
 	assert.Equal(t, "call-hosted-inflight", limitResp.Items[0].ID)
 }
 
+func TestProductRelayCorrelationAndTraceFiltering(t *testing.T) {
+	db := setupOpsTestDB(t)
+	t.Setenv("PRODUCT_RELAY_BYOK_SYNC_TOKEN", testOpsSyncToken)
+	engine := newOpsTestEngine()
+
+	// Helper unit assertions for header extraction and W3C traceparent parsing.
+	assert.Equal(t, "corr_abc.123:x-y", parseProductTraceIdentifier(" corr_abc.123:x-y "))
+	assert.Equal(t, "", parseProductTraceIdentifier("bad value with space"))
+	assert.Equal(t, "", parseProductTraceIdentifier("bad\r\nid"))
+	assert.Equal(t, "", parseProductTraceIdentifier(strings.Repeat("a", 129)))
+	assert.Equal(t, "0af7651916cd43dd8448eb211c80319c", parseTraceparentTraceID("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"))
+	assert.Equal(t, "", parseTraceparentTraceID("00-00000000000000000000000000000000-b7ad6b7169203331-01"))
+	assert.Equal(t, "", parseTraceparentTraceID("ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"))
+	assert.Equal(t, "", parseTraceparentTraceID("malformed"))
+
+	headers := http.Header{}
+	headers.Set("X-Trace-Id", "explicit-trace-1")
+	headers.Set("traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+	assert.Equal(t, "explicit-trace-1", extractTraceIDFromHeaders(headers))
+	headers.Del("X-Trace-Id")
+	assert.Equal(t, "0af7651916cd43dd8448eb211c80319c", extractTraceIDFromHeaders(headers))
+	headers.Add("X-Correlation-Id", "corr-1")
+	headers.Add("X-Correlation-Id", "corr-2")
+	assert.Equal(t, "", extractSingleHeaderID(headers, productCorrelationIDHeader), "duplicate headers must be rejected")
+
+	calls := []model.ProductModelCall{
+		{
+			CallID:        "call-corr-1",
+			AttemptID:     "att-c1",
+			RequestHash:   "hash-c1",
+			ProductID:     "prod-a",
+			Environment:   "prod",
+			CorrelationID: "corr-shared-1",
+			TraceID:       "0af7651916cd43dd8448eb211c80319c",
+			ProductUserID: "user-1",
+			Model:         "gpt-4o",
+			State:         "settled",
+			InputTokens:   int64Ptr(10),
+			OutputTokens:  int64Ptr(5),
+			CreatedAt:     1700000050000,
+			FinishedAt:    1700000051,
+		},
+		{
+			CallID:        "call-corr-other-tenant",
+			AttemptID:     "att-c2",
+			RequestHash:   "hash-c2",
+			ProductID:     "prod-secret",
+			Environment:   "prod",
+			CorrelationID: "corr-shared-1",
+			TraceID:       "0af7651916cd43dd8448eb211c80319c",
+			ProductUserID: "user-9",
+			Model:         "gpt-4o",
+			State:         "settled",
+			CreatedAt:     1700000060000,
+			FinishedAt:    1700000061,
+		},
+		{
+			CallID:        "call-corr-empty",
+			AttemptID:     "att-c3",
+			RequestHash:   "hash-c3",
+			ProductID:     "prod-a",
+			Environment:   "prod",
+			ProductUserID: "user-2",
+			Model:         "gpt-4o-mini",
+			State:         "settled",
+			CreatedAt:     1700000040000,
+			FinishedAt:    1700000041,
+		},
+	}
+	for i := range calls {
+		require.NoError(t, db.Create(&calls[i]).Error)
+	}
+
+	// Reject malformed correlationId / traceId query params -> 400
+	assert.Equal(t, http.StatusBadRequest, doOpsGet(engine, ProductRelayCallsPath+"?productIds=prod-a&correlationId=bad%20id", testOpsSyncToken).Code)
+	assert.Equal(t, http.StatusBadRequest, doOpsGet(engine, ProductRelayCallsPath+"?productIds=prod-a&traceId=bad/id", testOpsSyncToken).Code)
+
+	// Filter by correlationId stays strictly tenant-isolated and advertises correlationIndexSupported=true
+	rec := doOpsGet(engine, ProductRelayCallsPath+"?productIds=prod-a&correlationId=corr-shared-1", testOpsSyncToken)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp struct {
+		LogsStatus                string                   `json:"logsStatus"`
+		CorrelationIndexSupported bool                     `json:"correlationIndexSupported"`
+		Items                     []productRelayCallItem   `json:"items"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, "ok", resp.LogsStatus)
+	assert.True(t, resp.CorrelationIndexSupported)
+	require.Len(t, resp.Items, 1)
+	assert.Equal(t, "call-corr-1", resp.Items[0].ID)
+	assert.Equal(t, "corr-shared-1", resp.Items[0].CorrelationID)
+	assert.Equal(t, "0af7651916cd43dd8448eb211c80319c", resp.Items[0].TraceID)
+
+	// Filter by traceId returns only matching tenant's call
+	traceRec := doOpsGet(engine, ProductRelayCallsPath+"?productIds=prod-a&traceId=0af7651916cd43dd8448eb211c80319c", testOpsSyncToken)
+	require.Equal(t, http.StatusOK, traceRec.Code, traceRec.Body.String())
+	var traceResp struct {
+		Items []productRelayCallItem `json:"items"`
+	}
+	require.NoError(t, json.Unmarshal(traceRec.Body.Bytes(), &traceResp))
+	require.Len(t, traceResp.Items, 1)
+	assert.Equal(t, "call-corr-1", traceResp.Items[0].ID)
+
+	// Empty correlationId/traceId fields are omitted from JSON for backward compatibility
+	rawAll := doOpsGet(engine, ProductRelayCallsPath+"?productIds=prod-a", testOpsSyncToken)
+	require.Equal(t, http.StatusOK, rawAll.Code)
+	var allMap struct {
+		CorrelationIndexSupported bool             `json:"correlationIndexSupported"`
+		Items                     []map[string]any `json:"items"`
+	}
+	require.NoError(t, json.Unmarshal(rawAll.Body.Bytes(), &allMap))
+	assert.True(t, allMap.CorrelationIndexSupported)
+	require.Len(t, allMap.Items, 2)
+	_, hasCorr := allMap.Items[1]["correlationId"]
+	_, hasTrace := allMap.Items[1]["traceId"]
+	assert.False(t, hasCorr)
+	assert.False(t, hasTrace)
+}
+
 func TestProductRelayListChannelsRedactsSensitiveFieldsAndBuildsRoutes(t *testing.T) {
 	db := setupOpsTestDB(t)
 	t.Setenv("PRODUCT_RELAY_BYOK_SYNC_TOKEN", testOpsSyncToken)
