@@ -28,6 +28,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -2699,4 +2700,338 @@ func TestProductModelAllocationRenewalTransient503AndPermanentRejections(t *test
 		return recRecovered.Code == http.StatusOK
 	}, 2*time.Second, 10*time.Millisecond)
 	product.WaitBackgroundRenewals()
+}
+
+type productEvidenceWant struct {
+	usage      string
+	status     string
+	model      string
+	cacheRead  *int64
+	cacheWrite *int64
+}
+
+func assertProductEvidence(t *testing.T, call model.ProductModelCall, want productEvidenceWant) {
+	t.Helper()
+	assert.Equal(t, want.status, lo.FromPtr(call.ProviderUsageStatus))
+	if want.usage == "" {
+		assert.Nil(t, call.ProviderUsage)
+	} else if assert.NotNil(t, call.ProviderUsage) {
+		assert.JSONEq(t, want.usage, *call.ProviderUsage)
+	}
+	assert.Equal(t, want.model, lo.FromPtr(call.ResponseModel))
+	assert.Equal(t, want.cacheRead, call.CacheReadTokens, "cache read")
+	assert.Equal(t, want.cacheWrite, call.CacheWriteTokens, "cache write")
+}
+
+func storedProductCall(t *testing.T, response http.ResponseWriter) model.ProductModelCall {
+	t.Helper()
+	var call model.ProductModelCall
+	require.NoError(t, model.DB.Take(&call, "call_id = ?", response.Header().Get("X-Product-Call-Id")).Error)
+	return call
+}
+
+func assertProductSends(t *testing.T, call model.ProductModelCall, sends, ambiguous int) {
+	t.Helper()
+	assert.Equal(t, &sends, call.DispatchedSends, "dispatched sends")
+	assert.Equal(t, &ambiguous, call.AmbiguousSends, "ambiguous sends")
+}
+
+type lockedLog struct {
+	mu   sync.Mutex
+	text strings.Builder
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.String()
+}
+
+func captureProductLogs(t *testing.T) *lockedLog {
+	t.Helper()
+	log := &lockedLog{}
+	common.LogWriterMu.Lock()
+	out, errOut := gin.DefaultWriter, gin.DefaultErrorWriter
+	gin.DefaultWriter, gin.DefaultErrorWriter = log, log
+	common.LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		common.LogWriterMu.Lock()
+		gin.DefaultWriter, gin.DefaultErrorWriter = out, errOut
+		common.LogWriterMu.Unlock()
+	})
+	return log
+}
+
+func TestProductModelProviderUsageEvidence(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
+	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
+	fixture := newProductRouteFixture(t, channel.Id, "http://127.0.0.1:1", 100)
+	engine := fixture.router(t)
+	logs := captureProductLogs(t)
+
+	const resolved = "gpt-4o-mini-2024-07-18"
+	chat := func(usage string) string {
+		return `{"id":"chatcmpl-e","object":"chat.completion","model":"` + resolved + `","choices":[{"index":0,"message":{"role":"assistant","content":"reply-content"},"finish_reason":"stop"}]` + usage + `}`
+	}
+	chatSSE := func(usage string) string {
+		return `data: {"id":"chatcmpl-e","object":"chat.completion.chunk","model":"` + resolved + `","choices":[{"index":0,"delta":{"content":"reply-content"}}],"usage":{"prompt_tokens":1}}` + "\n\n" +
+			`data: {"id":"chatcmpl-e","object":"chat.completion.chunk","model":"` + resolved + `","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":null}` + "\n\n" +
+			`data: {"id":"chatcmpl-e","object":"chat.completion.chunk","model":"` + resolved + `","choices":[]` + usage + "}\n\ndata: [DONE]\n\n"
+	}
+	responses := func(usage string) string {
+		return `{"id":"resp_e","object":"response","status":"completed","model":"` + resolved + `","output":[]` + usage + `}`
+	}
+	responsesSSE := func(usage string) string {
+		return `data: {"type":"response.created","response":{"id":"resp_e","status":"in_progress","model":"` + resolved + `","usage":null}}` + "\n\n" +
+			`data: {"type":"response.completed","response":` + responses(usage) + "}\n\n"
+	}
+	image := func(usage string) string {
+		return `{"created":1,"data":[{"b64_json":"aW1n","generation_id":"gen_e"}]` + usage + `}`
+	}
+	const (
+		chatWrites = `{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":40,"cache_write_tokens":30,"cache_write_tokens_details":{"ttl_30m_tokens":10,"ttl_12h_tokens":20},"cached_creation_tokens":30,"cache_creation_input_tokens":25,"audio_tokens":7},"completion_tokens_details":{"reasoning_tokens":5}}`
+		respUsage  = `{"input_tokens":80,"output_tokens":25,"total_tokens":105,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":12}}`
+		imageUsage = `{"input_tokens":14,"output_tokens":196,"input_tokens_details":{"text_tokens":10,"image_tokens":4}}`
+		chatCounts = `"prompt_tokens":100,"completion_tokens":20,"total_tokens":120`
+	)
+	n := common.GetPointer[int64]
+	manyFields := make([]string, 0, 2000)
+	for i := range 2000 {
+		manyFields = append(manyFields, fmt.Sprintf(`"extra_%d":%d`, i, i))
+	}
+
+	type evidenceCase struct {
+		name    string
+		path    string
+		stream  bool
+		reply   string
+		state   string
+		noCount bool
+		want    productEvidenceWant
+	}
+	cases := []evidenceCase{
+		{name: "chat json", path: controller.ProductChatPath, reply: chat(`,"usage":` + chatWrites),
+			want: productEvidenceWant{usage: chatWrites, status: "stored", model: resolved, cacheRead: n(40), cacheWrite: n(30)}},
+		{name: "chat stream", path: controller.ProductChatPath, stream: true, reply: chatSSE(`,"usage":` + chatWrites),
+			want: productEvidenceWant{usage: chatWrites, status: "stored", model: resolved, cacheRead: n(40), cacheWrite: n(30)}},
+		{name: "responses json", path: controller.ProductResponsesPath, reply: responses(`,"usage":` + respUsage),
+			want: productEvidenceWant{usage: respUsage, status: "stored", model: resolved, cacheRead: n(0), cacheWrite: n(12)}},
+		{name: "responses stream", path: controller.ProductResponsesPath, stream: true, reply: responsesSSE(`,"usage":` + respUsage),
+			want: productEvidenceWant{usage: respUsage, status: "stored", model: resolved, cacheRead: n(0), cacheWrite: n(12)}},
+		{name: "image without a declared model", path: controller.ProductImagesGenerationsPath, reply: image(`,"usage":` + imageUsage),
+			want: productEvidenceWant{usage: imageUsage, status: "stored"}},
+		{name: "deepseek cache hit", path: controller.ProductChatPath, reply: chat(`,"usage":{` + chatCounts + `,"prompt_cache_hit_tokens":64}`),
+			want: productEvidenceWant{usage: `{` + chatCounts + `,"prompt_cache_hit_tokens":64}`, status: "stored", model: resolved, cacheRead: n(64)}},
+		{name: "negative and oversized counts", path: controller.ProductChatPath, reply: chat(`,"usage":{` + chatCounts + `,"prompt_tokens_details":{"cached_tokens":-1,"cache_write_tokens":2147483648}}`),
+			want: productEvidenceWant{usage: `{` + chatCounts + `,"prompt_tokens_details":{"cached_tokens":-1,"cache_write_tokens":2147483648}}`, status: "stored", model: resolved}},
+		{name: "strings and hostile keys are dropped", path: controller.ProductChatPath,
+			reply: chat(`,"usage":{` + chatCounts + `,"note":"sk-leaked-secret","sk-leaked-key":1,"` + strings.Repeat("k", 65) + `":1,"messages":[{"role":"user","content":"leaked-content","n":3},"leaked-item",true,null]}`),
+			want:  productEvidenceWant{usage: `{` + chatCounts + `,"messages":[{"n":3},true,null]}`, status: "stored", model: resolved}},
+		{name: "stream usage of the wrong shape", path: controller.ProductChatPath, stream: true, reply: chatSSE(`,"usage":"sk-leaked-secret"`),
+			state: model.ProductCallPendingReview, noCount: true, want: productEvidenceWant{status: "invalid", model: resolved}},
+		{name: "json usage of the wrong shape", path: controller.ProductChatPath, reply: chat(`,"usage":["leaked-content"]`),
+			state: model.ProductCallPendingReview, noCount: true, want: productEvidenceWant{status: "invalid", model: resolved}},
+		{name: "malformed body", path: controller.ProductResponsesPath, reply: `{"id":"resp_e","usage":{"input_tokens":`,
+			state: model.ProductCallPendingReview, noCount: true, want: productEvidenceWant{status: "invalid"}},
+		{name: "no usage", path: controller.ProductChatPath, reply: chat(""),
+			state: model.ProductCallPendingReview, noCount: true, want: productEvidenceWant{status: "absent", model: resolved}},
+		{name: "too large", path: controller.ProductChatPath, reply: chat(`,"usage":{` + chatCounts + `,"prompt_tokens_details":{"cached_tokens":9},` + strings.Join(manyFields, ",") + `}`),
+			want: productEvidenceWant{status: "too_large", model: resolved, cacheRead: n(9)}},
+		{name: "too deep", path: controller.ProductChatPath, reply: chat(`,"usage":{` + chatCounts + `,"d":` + strings.Repeat("[", 40) + strings.Repeat("]", 40) + `}`),
+			want: productEvidenceWant{status: "invalid", model: resolved}},
+		{name: "total mismatch", path: controller.ProductChatPath, reply: chat(`,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":999}`),
+			state: model.ProductCallPendingReview, noCount: true,
+			want: productEvidenceWant{usage: `{"prompt_tokens":100,"completion_tokens":20,"total_tokens":999}`, status: "stored", model: resolved}},
+		{name: "stream total mismatch", path: controller.ProductChatPath, stream: true, reply: chatSSE(`,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":999}`),
+			state: model.ProductCallPendingReview, noCount: true,
+			want: productEvidenceWant{usage: `{"prompt_tokens":100,"completion_tokens":20,"total_tokens":999}`, status: "stored", model: resolved}},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+				w.Header().Set("Content-Type", "application/json")
+				if tc.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+				}
+				_, _ = io.WriteString(w, tc.reply)
+			}
+			body := relayTestBody
+			switch tc.path {
+			case controller.ProductResponsesPath:
+				body = responsesTestBody
+			case controller.ProductImagesGenerationsPath:
+				body = `{"model":"` + relayTestModel + `","prompt":"cat"}`
+			}
+			if tc.stream {
+				body = strings.TrimSuffix(body, "}") + `,"stream":true}`
+			}
+			call := storedProductCall(t, fixture.postPath(t, engine, tc.path, fmt.Sprintf("evidence-%d", i), body))
+
+			assertProductEvidence(t, call, tc.want)
+			assert.Equal(t, relayTestModel, call.UpstreamModel)
+			assert.Nil(t, call.ChannelKeyIndex)
+			if tc.state == "" {
+				tc.state = model.ProductCallConfirmed
+			}
+			assert.Equal(t, tc.state, call.State)
+			ambiguous := 0
+			if tc.noCount {
+				ambiguous = 1
+				assert.Nil(t, call.InputTokens)
+				assert.Nil(t, call.OutputTokens)
+				assert.Nil(t, call.TotalTokens)
+			} else {
+				assert.NotNil(t, call.TotalTokens)
+			}
+			assertProductSends(t, call, 1, ambiguous)
+		})
+	}
+
+	var stored []model.ProductModelCall
+	require.NoError(t, model.DB.Find(&stored).Error)
+	dump, err := common.Marshal(stored)
+	require.NoError(t, err)
+	for _, secret := range []string{"leaked", "reply-content", "hello there", "fake-upstream-key"} {
+		assert.NotContains(t, string(dump), secret)
+		assert.NotContains(t, logs.String(), secret)
+	}
+}
+
+func TestProductModelSendCountsAndCandidateEvidence(t *testing.T) {
+	newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
+	primary, backup := newFakeUpstream(t), newFakeUpstream(t)
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL
+	dead.Close()
+
+	install := func(name, baseURL, key string, info model.ChannelInfo) int {
+		ch := &model.Channel{
+			Type: constant.ChannelTypeOpenAI, Key: key, Status: common.ChannelStatusEnabled,
+			Name: name, Models: relayTestModel, Group: "default", BaseURL: &baseURL, ChannelInfo: info,
+		}
+		require.NoError(t, ch.Insert())
+		return ch.Id
+	}
+	usingKey := func(index int) model.ChannelInfo {
+		return model.ChannelInfo{
+			IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModeRandom,
+			MultiKeyStatusList: map[int]int{1 - index: common.ChannelStatusManuallyDisabled},
+		}
+	}
+	secondKey := install("second-key", primary.URL, "key-a\nkey-b", usingKey(1))
+	firstKey := install("first-key", primary.URL, "key-a\nkey-b", usingKey(0))
+	single := install("single", backup.URL, "backup-key", model.ChannelInfo{})
+	refused := install("refused", deadURL, "dead-key", model.ChannelInfo{})
+	model.InitChannelCache()
+
+	const usage = `{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":4}}`
+	answer := func(status int, usageField string) func(http.ResponseWriter, int, capturedRequest) {
+		return func(w http.ResponseWriter, _ int, _ capturedRequest) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			if status != http.StatusOK {
+				_, _ = io.WriteString(w, `{"error":{"type":"upstream","message":"failed"}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"id":"chatcmpl-s","model":"served-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]`+usageField+`}`)
+		}
+	}
+	hangUp := func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if assert.NoError(t, err) {
+			_ = conn.Close()
+		}
+	}
+	// A dropped connection leaves its handler unsynchronized with the next case.
+	var primaryAnswer, backupAnswer atomic.Pointer[func(http.ResponseWriter, int, capturedRequest)]
+	primary.respond = func(w http.ResponseWriter, n int, r capturedRequest) { (*primaryAnswer.Load())(w, n, r) }
+	backup.respond = func(w http.ResponseWriter, n int, r capturedRequest) { (*backupAnswer.Load())(w, n, r) }
+	ok := answer(http.StatusOK, `,"usage":`+usage)
+	one, zero := 1, 0
+	stored := productEvidenceWant{usage: usage, status: "stored", model: "served-model", cacheRead: common.GetPointer[int64](4)}
+
+	for name, tc := range map[string]struct {
+		channels         []int
+		primary, backup  func(http.ResponseWriter, int, capturedRequest)
+		state            string
+		channel          int
+		keyIndex         *int
+		sends, ambiguous int
+		want             productEvidenceWant
+	}{
+		"5xx then success":              {[]int{secondKey, single}, answer(503, ""), ok, model.ProductCallConfirmed, single, nil, 2, 1, stored},
+		"429 then success":              {[]int{secondKey, single}, answer(429, ""), ok, model.ProductCallConfirmed, single, nil, 2, 0, stored},
+		"refused then success":          {[]int{refused, single}, nil, ok, model.ProductCallConfirmed, single, nil, 1, 0, stored},
+		"refused then 429":              {[]int{refused, single}, nil, answer(429, ""), model.ProductCallPendingReview, refused, nil, 1, 0, productEvidenceWant{}},
+		"multi-key 5xx then 429":        {[]int{secondKey, single}, answer(503, ""), answer(429, ""), model.ProductCallPendingReview, secondKey, &one, 2, 1, productEvidenceWant{}},
+		"5xx then a reply uncounted":    {[]int{firstKey, single}, answer(503, ""), answer(200, `,"usage":{"prompt_tokens":1}`), model.ProductCallPendingReview, firstKey, &zero, 2, 2, productEvidenceWant{}},
+		"key index zero":                {[]int{firstKey}, ok, nil, model.ProductCallConfirmed, firstKey, &zero, 1, 0, stored},
+		"connection lost after sending": {[]int{firstKey}, hangUp, nil, model.ProductCallPendingReview, firstKey, &zero, 1, 1, productEvidenceWant{}},
+		"only a rejection":              {[]int{single}, nil, answer(400, ""), model.ProductCallRejected, single, nil, 1, 0, productEvidenceWant{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			primaryAnswer.Store(&tc.primary)
+			backupAnswer.Store(&tc.backup)
+			fixture := newProductRouteFixture(t, tc.channels[0], "http://127.0.0.1:1", 100)
+			config, err := common.Marshal(map[string]any{
+				"issuer": "test-resource", "product_id": "sample-product", "environment": "test", "model": relayTestModel,
+				"channel_ids": tc.channels, "max_output_tokens": 64, "trust_file": fixture.trustPath,
+				"billing_url": "http://127.0.0.1:1", "partition_id": "relay-test", "billing_account_ids": []string{"sample-payer"},
+			})
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(fixture.configPath, config, 0600))
+
+			call := storedProductCall(t, fixture.post(t, fixture.router(t), strings.ReplaceAll("sends-"+name, " ", "-"), relayTestBody))
+
+			assert.Equal(t, tc.state, call.State)
+			assert.Equal(t, tc.channel, call.ChannelID)
+			assert.Equal(t, tc.keyIndex, call.ChannelKeyIndex)
+			assertProductSends(t, call, tc.sends, tc.ambiguous)
+			assertProductEvidence(t, call, tc.want)
+		})
+	}
+}
+
+func TestProductModelStreamCutWithoutUsageIsAmbiguous(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ProductModelCall{}, &model.ProductModelAllocation{}, &model.ProductByokBinding{}))
+	channel := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "fake-upstream-key"))
+	fixture := newProductRouteFixture(t, channel.Id, "http://127.0.0.1:1", 10)
+	engine := fixture.router(t)
+	constant.StreamingTimeout = 1 // newRelayHarness restores it.
+
+	for name, disconnects := range map[string]bool{"client disconnect": true, "read timeout": false} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				chunk := `data: {"id":"chatcmpl-c","model":"gpt-4o-mini","choices":[{"index":0,"delta":{"content":"hi"}}]}` + "\n\n"
+				_, _ = io.WriteString(w, chunk+chunk)
+				w.(http.Flusher).Flush()
+				if disconnects {
+					cancel()
+					return
+				}
+				time.Sleep(1500 * time.Millisecond)
+			}
+			response := httptest.NewRecorder()
+			body := strings.TrimSuffix(relayTestBody, "}") + `,"stream":true}`
+			engine.ServeHTTP(response, fixture.request(t, strings.ReplaceAll(name, " ", "-"), body, fixture.claims()).WithContext(ctx))
+
+			call := storedProductCall(t, response)
+			assert.Equal(t, model.ProductCallPendingReview, call.State)
+			assert.Nil(t, call.TotalTokens)
+			assertProductSends(t, call, 1, 1)
+			assertProductEvidence(t, call, productEvidenceWant{status: "absent", model: "gpt-4o-mini"})
+		})
+	}
 }

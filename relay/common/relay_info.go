@@ -8,6 +8,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -103,6 +104,12 @@ type ProductRelayAttempt struct {
 	SaveEvidence      func() error
 	ByokSSRFProtected bool
 	ByokDialResolver  func(ctx context.Context, host string) ([]net.IPAddr, error)
+
+	Evidence ProductProviderEvidence
+	// HeadersWritten belongs to one candidate. The transport can set it from
+	// another goroutine, even after the relay moved on, so the next candidate
+	// gets a new flag. Dispatched is set earlier, before the connection exists.
+	HeadersWritten *atomic.Bool
 }
 
 type ProductTokenUsage struct {

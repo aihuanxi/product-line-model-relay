@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"time"
 
 	"gorm.io/gorm"
@@ -61,7 +62,7 @@ type ProductModelCall struct {
 	ProviderReply    string `gorm:"size:128"`
 	ReviewEvidence   string `gorm:"size:128;not null;default:''"`
 	State            string `gorm:"size:24;not null;index:idx_product_call_review"`
-	InputTokens      *int64
+	InputTokens      *int64 // Includes cache reads and writes; Claude's separate cache counts are already added in.
 	OutputTokens     *int64
 	TotalTokens      *int64
 	CreatedAt        int64 `gorm:"autoCreateTime:milli"`
@@ -70,6 +71,38 @@ type ProductModelCall struct {
 	DeliverAfter     int64 `gorm:"index"`
 	DeliveryTries    int
 	DeliveredAt      int64
+
+	ProductCallEvidence
+	// DispatchedSends counts the candidates whose request headers were written,
+	// so a refused connection or failed DNS lookup is not a send. HTTP/2
+	// transparent retries inside one candidate are not counted separately.
+	DispatchedSends *int
+	// AmbiguousSends counts the sends that returned neither usage nor a definite
+	// rejection. State follows a wider rule, so a call can be pending review
+	// with zero ambiguous sends: a refused connection followed by a 429 is one
+	// send, none ambiguous. Both counts stay NULL when ReviewExpired closes a
+	// call whose process died.
+	AmbiguousSends *int
+}
+
+// ProductCallEvidence describes one candidate, the one ChannelID names. NULL
+// means not recorded, which is different from a reported zero.
+type ProductCallEvidence struct {
+	// ProviderUsage keeps the keys, nesting, numbers, booleans and nulls of the
+	// upstream usage object. Claude streams store message_start and
+	// message_delta side by side; both can be cumulative, so never add them.
+	ProviderUsage *string `gorm:"type:text"`
+	// ProviderUsageStatus is stored, absent, too_large or invalid. It stays NULL
+	// when no successful response was read.
+	ProviderUsageStatus *string `gorm:"size:16"`
+	// ResponseModel is the model the upstream response declared; UpstreamModel is the one requested.
+	ResponseModel   *string `gorm:"size:255"`
+	CacheReadTokens *int64
+	// CacheWriteTokens covers every cache lifetime.
+	CacheWriteTokens *int64
+	// ChannelKeyIndex is the position in a multi-key channel's key list and only
+	// has meaning while that list is unchanged. NULL for single-key and BYOK channels.
+	ChannelKeyIndex *int
 }
 
 type ProductModelAllocation struct {
@@ -129,12 +162,20 @@ func BeginProductModelCall(ctx context.Context, candidate ProductModelCall, allo
 	return stored, stored.AttemptID == candidate.AttemptID, admitted, nil
 }
 
+// candidateColumns lists every column that describes a single candidate. They
+// are always written together so a row never mixes two candidates.
+func (call ProductModelCall) candidateColumns() map[string]any {
+	return map[string]any{
+		"channel_id": call.ChannelID, "provider_request": call.ProviderRequest, "provider_reply": call.ProviderReply, "upstream_model": call.UpstreamModel,
+		"provider_usage": call.ProviderUsage, "provider_usage_status": call.ProviderUsageStatus, "response_model": call.ResponseModel,
+		"cache_read_tokens": call.CacheReadTokens, "cache_write_tokens": call.CacheWriteTokens, "channel_key_index": call.ChannelKeyIndex,
+	}
+}
+
 func (call ProductModelCall) RecordProviderEvidence(ctx context.Context) error {
 	return DB.WithContext(ctx).Model(&ProductModelCall{}).
 		Where("call_id = ? AND state = ?", call.CallID, ProductCallInFlight).
-		Updates(map[string]any{
-			"channel_id": call.ChannelID, "provider_request": call.ProviderRequest, "provider_reply": call.ProviderReply, "upstream_model": call.UpstreamModel,
-		}).Error
+		Updates(call.candidateColumns()).Error
 }
 
 func (call ProductModelCall) Finish(ctx context.Context, state string) error {
@@ -143,13 +184,15 @@ func (call ProductModelCall) Finish(ctx context.Context, state string) error {
 	if state == ProductCallConfirmed || state == ProductCallPendingReview {
 		due = now
 	}
+	columns := call.candidateColumns()
+	maps.Copy(columns, map[string]any{
+		"state": state, "finished_at": now, "deliver_after": due,
+		"input_tokens": call.InputTokens, "output_tokens": call.OutputTokens, "total_tokens": call.TotalTokens,
+		"dispatched_sends": call.DispatchedSends, "ambiguous_sends": call.AmbiguousSends,
+	})
 	update := DB.WithContext(ctx).Model(&ProductModelCall{}).
 		Where("call_id = ? AND state = ?", call.CallID, ProductCallInFlight).
-		Updates(map[string]any{
-			"state": state, "finished_at": now, "deliver_after": due,
-			"channel_id": call.ChannelID, "provider_request": call.ProviderRequest, "provider_reply": call.ProviderReply, "upstream_model": call.UpstreamModel,
-			"input_tokens": call.InputTokens, "output_tokens": call.OutputTokens, "total_tokens": call.TotalTokens,
-		})
+		Updates(columns)
 	if update.Error == nil && update.RowsAffected != 1 {
 		return errors.New("product model attempt is no longer in flight")
 	}

@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/regexp"
@@ -610,6 +612,11 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	if attempt := info.ProductAttempt; attempt != nil {
 		attempt.Dispatched = true
 		attempt.UpstreamModel = info.UpstreamModelName
+		written := &atomic.Bool{}
+		attempt.HeadersWritten = written
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+			WroteHeaders: func() { written.Store(true) },
+		}))
 	}
 	resp, err := relayClient.Do(req)
 	if err != nil {
