@@ -275,6 +275,18 @@ func TestProductRelayCorrelationAndTraceFiltering(t *testing.T) {
 	headers.Set("X-Trace-Id", "explicit-trace-1")
 	headers.Set("traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
 	assert.Equal(t, "explicit-trace-1", extractTraceIDFromHeaders(headers))
+
+	// Explicit invalid, empty, or duplicated X-Trace-Id must NOT silently fall back to traceparent.
+	headers.Set("X-Trace-Id", "invalid trace id with spaces")
+	assert.Equal(t, "", extractTraceIDFromHeaders(headers), "invalid X-Trace-Id must not fall back to traceparent")
+	headers.Set("X-Trace-Id", "   ")
+	assert.Equal(t, "", extractTraceIDFromHeaders(headers), "explicit blank X-Trace-Id must not fall back to traceparent")
+	headers.Del("X-Trace-Id")
+	headers.Add("X-Trace-Id", "trace-1")
+	headers.Add("X-Trace-Id", "trace-2")
+	assert.Equal(t, "", extractTraceIDFromHeaders(headers), "duplicate X-Trace-Id must not fall back to traceparent")
+
+	// When X-Trace-Id header is absent, traceparent is used.
 	headers.Del("X-Trace-Id")
 	assert.Equal(t, "0af7651916cd43dd8448eb211c80319c", extractTraceIDFromHeaders(headers))
 	headers.Add("X-Correlation-Id", "corr-1")
@@ -313,6 +325,22 @@ func TestProductRelayCorrelationAndTraceFiltering(t *testing.T) {
 			FinishedAt:    1700000061,
 		},
 		{
+			CallID:        "call-corr-staging",
+			AttemptID:     "att-c4",
+			RequestHash:   "hash-c4",
+			ProductID:     "prod-a",
+			Environment:   "staging",
+			CorrelationID: "corr-shared-1",
+			TraceID:       "0af7651916cd43dd8448eb211c80319c",
+			ProductUserID: "user-1",
+			Model:         "gpt-4o",
+			State:         "settled",
+			InputTokens:   int64Ptr(12),
+			OutputTokens:  int64Ptr(6),
+			CreatedAt:     1700000055000,
+			FinishedAt:    1700000056,
+		},
+		{
 			CallID:        "call-corr-empty",
 			AttemptID:     "att-c3",
 			RequestHash:   "hash-c3",
@@ -329,28 +357,40 @@ func TestProductRelayCorrelationAndTraceFiltering(t *testing.T) {
 		require.NoError(t, db.Create(&calls[i]).Error)
 	}
 
-	// Reject malformed correlationId / traceId query params -> 400
+	// Reject malformed environment / correlationId / traceId query params -> 400
+	assert.Equal(t, http.StatusBadRequest, doOpsGet(engine, ProductRelayCallsPath+"?productIds=prod-a&environment=bad%20env", testOpsSyncToken).Code)
 	assert.Equal(t, http.StatusBadRequest, doOpsGet(engine, ProductRelayCallsPath+"?productIds=prod-a&correlationId=bad%20id", testOpsSyncToken).Code)
 	assert.Equal(t, http.StatusBadRequest, doOpsGet(engine, ProductRelayCallsPath+"?productIds=prod-a&traceId=bad/id", testOpsSyncToken).Code)
 
-	// Filter by correlationId stays strictly tenant-isolated and advertises correlationIndexSupported=true
-	rec := doOpsGet(engine, ProductRelayCallsPath+"?productIds=prod-a&correlationId=corr-shared-1", testOpsSyncToken)
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	var resp struct {
-		LogsStatus                string                   `json:"logsStatus"`
-		CorrelationIndexSupported bool                     `json:"correlationIndexSupported"`
-		Items                     []productRelayCallItem   `json:"items"`
+	// Filter by environment + correlationId isolates staging vs prod calls even when productId & correlationId match
+	prodRec := doOpsGet(engine, ProductRelayCallsPath+"?productIds=prod-a&environment=prod&correlationId=corr-shared-1", testOpsSyncToken)
+	require.Equal(t, http.StatusOK, prodRec.Code, prodRec.Body.String())
+	var prodResp struct {
+		LogsStatus                string                 `json:"logsStatus"`
+		CorrelationIndexSupported bool                   `json:"correlationIndexSupported"`
+		Items                     []productRelayCallItem `json:"items"`
 	}
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	assert.Equal(t, "ok", resp.LogsStatus)
-	assert.True(t, resp.CorrelationIndexSupported)
-	require.Len(t, resp.Items, 1)
-	assert.Equal(t, "call-corr-1", resp.Items[0].ID)
-	assert.Equal(t, "corr-shared-1", resp.Items[0].CorrelationID)
-	assert.Equal(t, "0af7651916cd43dd8448eb211c80319c", resp.Items[0].TraceID)
+	require.NoError(t, json.Unmarshal(prodRec.Body.Bytes(), &prodResp))
+	assert.Equal(t, "ok", prodResp.LogsStatus)
+	assert.True(t, prodResp.CorrelationIndexSupported)
+	require.Len(t, prodResp.Items, 1)
+	assert.Equal(t, "call-corr-1", prodResp.Items[0].ID)
+	assert.Equal(t, "prod", prodResp.Items[0].Environment)
+	assert.Equal(t, "corr-shared-1", prodResp.Items[0].CorrelationID)
+	assert.Equal(t, "0af7651916cd43dd8448eb211c80319c", prodResp.Items[0].TraceID)
 
-	// Filter by traceId returns only matching tenant's call
-	traceRec := doOpsGet(engine, ProductRelayCallsPath+"?productIds=prod-a&traceId=0af7651916cd43dd8448eb211c80319c", testOpsSyncToken)
+	stagingRec := doOpsGet(engine, ProductRelayCallsPath+"?productIds=prod-a&environment=staging&correlationId=corr-shared-1", testOpsSyncToken)
+	require.Equal(t, http.StatusOK, stagingRec.Code, stagingRec.Body.String())
+	var stagingResp struct {
+		Items []productRelayCallItem `json:"items"`
+	}
+	require.NoError(t, json.Unmarshal(stagingRec.Body.Bytes(), &stagingResp))
+	require.Len(t, stagingResp.Items, 1)
+	assert.Equal(t, "call-corr-staging", stagingResp.Items[0].ID)
+	assert.Equal(t, "staging", stagingResp.Items[0].Environment)
+
+	// Filter by traceId + environment returns only matching tenant + environment call
+	traceRec := doOpsGet(engine, ProductRelayCallsPath+"?productIds=prod-a&environment=prod&traceId=0af7651916cd43dd8448eb211c80319c", testOpsSyncToken)
 	require.Equal(t, http.StatusOK, traceRec.Code, traceRec.Body.String())
 	var traceResp struct {
 		Items []productRelayCallItem `json:"items"`
@@ -360,7 +400,7 @@ func TestProductRelayCorrelationAndTraceFiltering(t *testing.T) {
 	assert.Equal(t, "call-corr-1", traceResp.Items[0].ID)
 
 	// Empty correlationId/traceId fields are omitted from JSON for backward compatibility
-	rawAll := doOpsGet(engine, ProductRelayCallsPath+"?productIds=prod-a", testOpsSyncToken)
+	rawAll := doOpsGet(engine, ProductRelayCallsPath+"?productIds=prod-a&environment=prod", testOpsSyncToken)
 	require.Equal(t, http.StatusOK, rawAll.Code)
 	var allMap struct {
 		CorrelationIndexSupported bool             `json:"correlationIndexSupported"`
