@@ -117,8 +117,13 @@ func extractSingleHeaderID(headers http.Header, name string) string {
 }
 
 func extractTraceIDFromHeaders(headers http.Header) string {
-	if explicit := extractSingleHeaderID(headers, productTraceIDHeader); explicit != "" {
-		return explicit
+	explicitVals := headers.Values(productTraceIDHeader)
+	if len(explicitVals) > 0 {
+		// Never silently fall back to traceparent when the client explicitly supplied X-Trace-Id.
+		if len(explicitVals) != 1 {
+			return ""
+		}
+		return parseProductTraceIdentifier(explicitVals[0])
 	}
 	vals := headers.Values(productTraceparentHeader)
 	if len(vals) != 1 {

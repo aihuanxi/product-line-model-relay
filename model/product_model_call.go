@@ -43,8 +43,12 @@ type ProductModelCall struct {
 	ProductID        string `gorm:"size:128;not null"`
 	Environment      string `gorm:"size:128;not null"`
 	DeliveryScope    string `gorm:"size:64;not null;default:'';index"`
-	CorrelationID    string `gorm:"size:128;not null;default:'';index"`
-	TraceID          string `gorm:"size:128;not null;default:'';index"`
+	// Do NOT attach GORM auto-migrated single-column indexes to CorrelationID / TraceID:
+	// most historical rows store '' and startup AutoMigrate would bloat B-trees and lock hot writes.
+	// Use the online partial composite index migration helper / SQL instead
+	// (see model/product_model_call_index_migration.go & docs/product-model-calls-trace-index-migration.md).
+	CorrelationID    string `gorm:"size:128;not null;default:''"`
+	TraceID          string `gorm:"size:128;not null;default:''"`
 	ProductUserID    string `gorm:"size:128;not null"`
 	WorkspaceID      string `gorm:"size:128;not null"`
 	BillingAccountID string `gorm:"size:128;not null"`

@@ -34,6 +34,7 @@ const (
 type productRelayCallRow struct {
 	CallID        string `gorm:"column:call_id"`
 	ProductID     string `gorm:"column:product_id"`
+	Environment   string `gorm:"column:environment"`
 	CorrelationID string `gorm:"column:correlation_id"`
 	TraceID       string `gorm:"column:trace_id"`
 	ProductUserID string `gorm:"column:product_user_id"`
@@ -51,6 +52,7 @@ type productRelayCallItem struct {
 	ID                   string   `json:"id"`
 	Timestamp            string   `json:"timestamp"`
 	ExternalRcpProductID string   `json:"externalRcpProductId"`
+	Environment          string   `json:"environment,omitempty"`
 	CorrelationID        string   `json:"correlationId,omitempty"`
 	TraceID              string   `json:"traceId,omitempty"`
 	ProductUserID        string   `json:"productUserId"`
@@ -219,6 +221,15 @@ func (r *ProductRelay) ListCalls(c *gin.Context) {
 		byokJSONError(c, http.StatusBadRequest, "invalid_request", "limit must be an integer between 1 and 200.")
 		return
 	}
+	rawEnvironment := strings.TrimSpace(c.Query("environment"))
+	environment := ""
+	if rawEnvironment != "" {
+		if !validProductID(rawEnvironment) {
+			byokJSONError(c, http.StatusBadRequest, "invalid_request", "environment must be a valid identifier.")
+			return
+		}
+		environment = rawEnvironment
+	}
 	rawCorrelationID := strings.TrimSpace(c.Query("correlationId"))
 	correlationID := ""
 	if rawCorrelationID != "" {
@@ -240,9 +251,12 @@ func (r *ProductRelay) ListCalls(c *gin.Context) {
 
 	query := model.DB.WithContext(c.Request.Context()).
 		Model(&model.ProductModelCall{}).
-		Select("call_id, product_id, correlation_id, trace_id, product_user_id, model, billing_mode, byok_provider, state, input_tokens, output_tokens, created_at, finished_at").
+		Select("call_id, product_id, environment, correlation_id, trace_id, product_user_id, model, billing_mode, byok_provider, state, input_tokens, output_tokens, created_at, finished_at").
 		Where("product_id IN ?", productIDs)
 
+	if environment != "" {
+		query = query.Where("environment = ?", environment)
+	}
 	if correlationID != "" {
 		query = query.Where("correlation_id = ?", correlationID)
 	}
@@ -281,6 +295,7 @@ func (r *ProductRelay) ListCalls(c *gin.Context) {
 			ID:                   row.CallID,
 			Timestamp:            time.UnixMilli(row.CreatedAt).UTC().Format(time.RFC3339Nano),
 			ExternalRcpProductID: row.ProductID,
+			Environment:          strings.TrimSpace(row.Environment),
 			CorrelationID:        strings.TrimSpace(row.CorrelationID),
 			TraceID:              strings.TrimSpace(row.TraceID),
 			ProductUserID:        row.ProductUserID,
