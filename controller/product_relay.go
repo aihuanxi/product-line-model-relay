@@ -49,12 +49,82 @@ type productPreparedRequest struct {
 	rawToken       string
 	proof          string
 	idempotencyKey string
+	correlationID  string
+	traceID        string
 	trust          *productRelayTrust
 	grant          *productGrant
 	storage        common.BodyStorage
 	bodyHash       string
 	contentType    string
 	isMultipart    bool
+}
+
+const (
+	productCorrelationIDHeader = "X-Correlation-Id"
+	productTraceIDHeader       = "X-Trace-Id"
+	productTraceparentHeader   = "traceparent"
+)
+
+func parseProductTraceIdentifier(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 128 {
+		return ""
+	}
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if !isAlphaNum && ch != '.' && ch != '_' && ch != ':' && ch != '-' {
+			return ""
+		}
+	}
+	return trimmed
+}
+
+// parseTraceparentTraceID extracts the 32-hex-char trace-id from a W3C traceparent header,
+// rejecting malformed headers and the all-zero trace-id.
+func parseTraceparentTraceID(raw string) string {
+	parts := strings.Split(strings.TrimSpace(raw), "-")
+	if len(parts) != 4 || len(parts[0]) != 2 || len(parts[1]) != 32 || len(parts[2]) != 16 || len(parts[3]) != 2 {
+		return ""
+	}
+	if strings.EqualFold(parts[0], "ff") {
+		return ""
+	}
+	traceID := strings.ToLower(parts[1])
+	allZero := true
+	for i := 0; i < len(traceID); i++ {
+		ch := traceID[i]
+		isHex := (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')
+		if !isHex {
+			return ""
+		}
+		if ch != '0' {
+			allZero = false
+		}
+	}
+	if allZero {
+		return ""
+	}
+	return traceID
+}
+
+func extractSingleHeaderID(headers http.Header, name string) string {
+	vals := headers.Values(name)
+	if len(vals) != 1 {
+		return ""
+	}
+	return parseProductTraceIdentifier(vals[0])
+}
+
+func extractTraceIDFromHeaders(headers http.Header) string {
+	if explicit := extractSingleHeaderID(headers, productTraceIDHeader); explicit != "" {
+		return explicit
+	}
+	vals := headers.Values(productTraceparentHeader)
+	if len(vals) != 1 {
+		return ""
+	}
+	return parseTraceparentTraceID(vals[0])
 }
 
 // productCandidateSnapshot holds every stored column that belongs to one candidate.
@@ -203,9 +273,14 @@ func (r *ProductRelay) prepareProductRequest(c *gin.Context, routePath string, a
 	auth := headers.Values("Authorization")
 	proofs := headers.Values(productProofHeader)
 	keys := headers.Values("Idempotency-Key")
+	correlationID := extractSingleHeaderID(headers, productCorrelationIDHeader)
+	traceID := extractTraceIDFromHeaders(headers)
 	headers.Del("Authorization")
 	headers.Del(productProofHeader)
 	headers.Del("Idempotency-Key")
+	headers.Del(productCorrelationIDHeader)
+	headers.Del(productTraceIDHeader)
+	headers.Del(productTraceparentHeader)
 	c.Request.URL.RawQuery = ""
 	if len(auth) != 1 || len(proofs) != 1 {
 		productError(c, http.StatusUnauthorized, "invalid_resource_credential", i18n.MsgProductCredentialsRequired)
@@ -292,6 +367,8 @@ func (r *ProductRelay) prepareProductRequest(c *gin.Context, routePath string, a
 		rawToken:       rawToken,
 		proof:          proofs[0],
 		idempotencyKey: keys[0],
+		correlationID:  correlationID,
+		traceID:        traceID,
 		trust:          trust,
 		grant:          grant,
 		storage:        storage,
@@ -415,7 +492,8 @@ func (r *ProductRelay) executeProductRelay(
 		allocationKey := sha256.Sum256([]byte(grant.Environment + "\x00" + grant.ProductID + "\x00" + alloc.ID))
 		return model.BeginProductModelCall(c.Request.Context(), model.ProductModelCall{
 			CallID: callIDHex, AttemptID: uuid.NewString(), RequestHash: prep.bodyHash, State: model.ProductCallInFlight,
-			ProductID: grant.ProductID, Environment: grant.Environment, DeliveryScope: scope.Key(), ProductUserID: grant.Subject,
+			ProductID: grant.ProductID, Environment: grant.Environment, DeliveryScope: scope.Key(),
+			CorrelationID: prep.correlationID, TraceID: prep.traceID, ProductUserID: grant.Subject,
 			WorkspaceID: grant.WorkspaceID, BillingAccountID: grant.BillingAccountID, OrganizationID: grant.OrganizationID, InstanceID: grant.InstanceID,
 			AccessID: grant.AccessID, IssuanceID: grant.ID, AllocationID: alloc.ID, Model: modelName, ChannelID: initialChannelID,
 			BillingMode: billingMode, ByokCredentialID: byokCredentialID, ByokProvider: byokProvider, ByokKeyVersion: byokKeyVersion,

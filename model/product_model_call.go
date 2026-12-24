@@ -43,6 +43,8 @@ type ProductModelCall struct {
 	ProductID        string `gorm:"size:128;not null"`
 	Environment      string `gorm:"size:128;not null"`
 	DeliveryScope    string `gorm:"size:64;not null;default:'';index"`
+	CorrelationID    string `gorm:"size:128;not null;default:'';index"`
+	TraceID          string `gorm:"size:128;not null;default:'';index"`
 	ProductUserID    string `gorm:"size:128;not null"`
 	WorkspaceID      string `gorm:"size:128;not null"`
 	BillingAccountID string `gorm:"size:128;not null"`
